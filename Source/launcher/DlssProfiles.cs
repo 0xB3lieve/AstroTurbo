@@ -38,6 +38,22 @@ namespace PlayroomNative
                 if (!EnumDisplayDevices(null, index, ref info, 0)) break;
                 if (!string.IsNullOrWhiteSpace(info.DeviceString) && !found.Contains(info.DeviceString.Trim())) found.Add(info.DeviceString.Trim());
             }
+            // EnumDisplayDevices lists the adapters that drive a display. On a laptop with two GPUs the NVIDIA one usually
+            // drives none (the integrated GPU shows its frames), so it was missing: next to a Radeon 890M an RTX 4070
+            // Laptop GPU looked like an AMD-only PC and ray tracing was turned off. WMI lists every video controller
+            // Windows has a driver for and that is present.
+            try
+            {
+                using (var searcher = new System.Management.ManagementObjectSearcher("SELECT Name FROM Win32_VideoController"))
+                using (var results = searcher.Get())
+                    foreach (System.Management.ManagementBaseObject controller in results)
+                        using (controller)
+                        {
+                            var name = (controller["Name"] as string ?? "").Trim();
+                            if (name.Length != 0 && !found.Contains(name)) found.Add(name);
+                        }
+            }
+            catch (Exception) { }   // no WMI service: keep the display adapters
             names = found;
             return names;
         }

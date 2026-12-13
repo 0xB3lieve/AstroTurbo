@@ -1,0 +1,74 @@
+diff --git a/core/kyty/common/assert.cpp b/core/kyty/common/assert.cpp
+index 37e743c..1c08212 100644
+--- a/core/kyty/common/assert.cpp
++++ b/core/kyty/common/assert.cpp
+@@ -8,8 +8,25 @@
+ #include <fmt/format.h>
+ #include <string>
+ 
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++#endif
++
+ namespace Common {
+ 
++// Changed by PlayroomNative (2026-12-13): a fatal error ends the process with TerminateProcess. std::_Exit runs
++// ExitProcess, which stops the other threads (the game window closes) and then calls every DLL's detach code; after a
++// lost Vulkan device the graphics driver's detach can wait forever, so the process stayed in Task Manager and the
++// launcher never saw the game end. TerminateProcess skips the detach code; the logs are flushed before it.
++[[noreturn]] void TerminateNow(int code) {
++#if defined(_WIN32)
++	TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
++#endif
++	std::_Exit(code);
++}
++
+ static thread_local bool t_soft_exit = false;
+ 
+ SoftExitScope::SoftExitScope(): m_previous(t_soft_exit) {
+@@ -34,7 +51,7 @@ static void ThrowIfSoft([[maybe_unused]] const std::string& text) {
+ 	                                      title, text, file, line));
+ 	Subsystems::EmergencyShutdownActive();
+ 	std::fflush(nullptr);
+-	std::_Exit(321);
++	TerminateNow(321);
+ }
+ 
+ void DbgExitIfHandler(const char* expr, const char* file, int line) {
+diff --git a/core/kyty/common/assert.h b/core/kyty/common/assert.h
+index 120adeb..9d126b1 100644
+--- a/core/kyty/common/assert.h
++++ b/core/kyty/common/assert.h
+@@ -25,6 +25,9 @@ private:
+ 	bool m_previous;
+ };
+ 
++// Ends the process at once with this exit code, without running DLL detach code (see assert.cpp).
++[[noreturn]] void TerminateNow(int code);
++
+ [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text);
+ [[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line);
+ [[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line);
+diff --git a/core/kyty/graphics/host_gpu/pageManager.cpp b/core/kyty/graphics/host_gpu/pageManager.cpp
+index fe0d1e2..a897238 100644
+--- a/core/kyty/graphics/host_gpu/pageManager.cpp
++++ b/core/kyty/graphics/host_gpu/pageManager.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/pageManager.h"
+ 
+ #include "common/alignment.h"
++#include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "common/timer.h"
+ #include "common/virtualMemory.h"
+@@ -78,7 +79,7 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
+ 	std::fflush(stderr);
+ 	Log::WriteToSessionLog(std::string("PageManager fatal: ") + text + "\n");
+ 	Log::Flush();
+-	std::_Exit(322);
++	Common::TerminateNow(322);   // Changed by PlayroomNative (2026-12-13): no DLL detach code, see assert.cpp
+ }
+ 
+ using SpinGuard = Common::ScopedLock<TrackingSpinLock>;

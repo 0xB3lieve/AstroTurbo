@@ -402,7 +402,7 @@
     {
       "id": "nativert",
       "label": "Hardware ray tracing",
-      "help": "Off computes the game's ray tracing in shaders on any card. Try it off if reflections look wrong or the game is unstable. Auto keeps it off on AMD Radeon cards, where the driver can stop the game at start.",
+      "help": "Off does not compute the game's ray tracing (some reflections go missing) and is lighter for the graphics card: try it if the game freezes or the graphics card stops responding. Auto keeps it off on AMD Radeon cards, where the driver can stop the game at start.",
       "group": "Advanced",
       "choices": [
         { "label": "Auto (on, off on AMD Radeon)", "set": { "nativeRt": "1" } },
@@ -439,7 +439,9 @@
     "-1073740940": "Heap corruption (0xC0000374). Make sure you are on the latest release, then send Logs\\anykyty_run.log.",
     "3221226356": "Heap corruption (0xC0000374). Make sure you are on the latest release, then send Logs\\anykyty_run.log.",
     "-1073741515": "A required DLL is missing (0xC0000135). Set the game up again from RecompLauncher.",
-    "3221225781": "A required DLL is missing (0xC0000135). Set the game up again from RecompLauncher."
+    "3221225781": "A required DLL is missing (0xC0000135). Set the game up again from RecompLauncher.",
+    "321": "The game stopped after an engine error; the end of Logs\\anykyty_run.log says which. ErrorDeviceLost there means the graphics card stopped responding: try Hardware ray tracing Off.",
+    "322": "The game stopped after a memory tracking error. Send Logs\\anykyty_run.log."
   },
   "system": {
     "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }

@@ -65,7 +65,7 @@ namespace PlayroomNative
             new[] { "padAutoAssign", "1" },
             new[] { "invertCameraX", "0" },          // 1: right stick camera inverted horizontally -> ANYPS5_INVERT_CAMERA_X
             new[] { "invertCameraY", "0" },          // 1: right stick camera inverted vertically   -> ANYPS5_INVERT_CAMERA_Y          // 1: the controller last connected or used is player 1 -> ANYPS5_PAD_AUTO_ASSIGN
-            new[] { "nativeRt", "1" },               // 1: on except on AMD Radeon | on: on everywhere | 0: emulated in shaders -> KYTY_NATIVE_RT
+            new[] { "nativeRt", "1" },               // 1: on except on AMD Radeon | on: on everywhere | 0: off (rays miss) | emulated: in shaders -> KYTY_NATIVE_RT, KYTY_RT_EMULATION
             new[] { "language", "auto" },            // auto | console language number -> ANYPS5_LANGUAGE
             new[] { "overlay", "0" },                // 0 | 1 | 2                    -> ANYPS5_OVERLAY
             new[] { "compileNotice", "1" },          // 0 hides the in-game "Compiling shaders" box -> ANYPS5_COMPILE_NOTICE
@@ -332,8 +332,15 @@ namespace PlayroomNative
             if (settings["invertCameraX"] == "1") env["ANYPS5_INVERT_CAMERA_X"] = "1";
             if (settings["invertCameraY"] == "1") env["ANYPS5_INVERT_CAMERA_Y"] = "1";
             var nativeRt = settings["nativeRt"].Trim().ToLowerInvariant();
-            if (nativeRt == "0" || GraphicsCards.SoftwareRayTracing(settings["gpu"]) || (nativeRt != "on" && GraphicsCards.AmdRayTracing(settings["gpu"])))
+            if (nativeRt == "0" || nativeRt == "emulated" || GraphicsCards.SoftwareRayTracing(settings["gpu"]) || (nativeRt != "on" && GraphicsCards.AmdRayTracing(settings["gpu"])))
+            {
                 env["KYTY_NATIVE_RT"] = "0";
+                // Off means no ray tracing at all: the BVH walks of the game's shaders run empty (their rays miss) instead
+                // of running emulated. The emulated walks are very heavy shaders: players' GPUs stopped (device lost) in
+                // them on an RTX 4070 Laptop and an RX 6600, and an old NVIDIA driver crashed compiling them.
+                // "emulated" keeps the old shader path for comparison.
+                if (nativeRt != "emulated") env["KYTY_RT_EMULATION"] = "0";
+            }
             var language = settings["language"].Trim().ToLowerInvariant();
             int languageNumber;
             if (language == "auto") env["ANYPS5_LANGUAGE"] = "auto";
@@ -410,6 +417,8 @@ namespace PlayroomNative
                 case 0xC0000374: return "The game stopped: heap corruption (0xC0000374).";
                 case 0xC0000409: return "The game stopped after a fatal error (0xC0000409).";
                 case 0xC0000135: return "A required DLL is missing (0xC0000135): convert the game again.";
+                case 321: return "The game stopped after an engine error (code 321); the last lines of the log say which. \"ErrorDeviceLost\" there means the graphics card stopped responding: try Hardware ray tracing off.";
+                case 322: return "The game stopped after a memory tracking error (code 322).";
                 default: return "The game stopped with code " + code + " (0x" + unchecked((uint)code).ToString("X8") + ").";
             }
         }

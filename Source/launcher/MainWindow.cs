@@ -1039,7 +1039,8 @@ namespace PlayroomNative
             settings["invertCameraX"] = invertCameraX.Checked ? "1" : "0";
             settings["invertCameraY"] = invertCameraY.Checked ? "1" : "0";
             // On an AMD card a tick means "on" (the default "1" leaves it off there).
-            settings["nativeRt"] = !nativeRt.Checked ? "0" : GraphicsCards.AmdRayTracing(gpu.Text) ? "on" : "1";
+            // An unticked box keeps "emulated" (set in the settings file or RecompLauncher) instead of turning it into "0".
+            settings["nativeRt"] = !nativeRt.Checked ? (settings["nativeRt"].Trim() == "emulated" ? "emulated" : "0") : GraphicsCards.AmdRayTracing(gpu.Text) ? "on" : "1";
             settings["language"] = ChoiceValue(language);
             settings["overlay"] = ChoiceValue(overlay);
             settings["pipelines"] = ChoiceValue(pipelines);
