@@ -68,3 +68,24 @@ va          = 0xa79ba0
 expected    = "554889e5"
 value       = "b001c390"
 description = "special bot release check: mov al,1; ret (all four months released)"
+
+# Gatcha puzzle count at start-up (0x14b20d0, called from 0x14b83e0): for gatcha_1..gatcha_28 it looks each puzzle
+# piece up in the puzzle table (0x420eb0 returns 0 when the name is missing) and reads entry->[0xc0]->[0x90]
+# ("collected") without checking for 0. Some players' games stopped there with an access violation reading 0xc0,
+# right after the save was read (logs of 2026-12-07 and 2026-12-13). The cave counts a missing piece, or one without
+# its state, as not collected. The jump replaces both loads (0x14b21bd is a branch target; 0x14b21c4 is not).
+[[patch]]
+name        = "gatcha_count_call"
+target      = "eboot.elf"
+va          = 0x14b21bd
+expected    = "488b83c00000000fb69890000000"
+value       = "e99e49a800cccccccccccccccccc"
+description = "gatcha puzzle count: jump to the null-checking cave instead of loading entry->[0xc0]->[0x90]"
+
+[[patch]]
+name        = "gatcha_count_cave"
+target      = "eboot.elf"
+va          = 0x1f36b60
+expected    = "000000000000000000000000000000000000000000000000000000000000000000000000"
+value       = "4885db7418488b83c00000004885c0740c0fb69890000000e94eb657ff31dbe947b657ff"
+description = "cave: ebx = (entry && entry->[0xc0]) ? entry->[0xc0]->[0x90] : 0, back to 0x14b21cb"

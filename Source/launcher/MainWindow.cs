@@ -1174,6 +1174,11 @@ namespace PlayroomNative
                 ConvertHere();
                 if (!Game.Converted || NativePrepare.RuntimeChanged) return;   // the conversion window said what failed
             }
+            // Game files the start-up needs (Game.MissingGameFiles): an incomplete dump or a stale app0\data link.
+            var missingFiles = Game.MissingGameFiles();
+            if (missingFiles.Count != 0 &&
+                MessageBox.Show(this, L.F("play.missingFiles", string.Join("\n", missingFiles)), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
             if (settings.UpscaleType == "dlss")
             {
                 try

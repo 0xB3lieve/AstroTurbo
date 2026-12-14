@@ -228,6 +228,28 @@ namespace PlayroomNative
 
         public static bool Converted { get { return File.Exists(Exe); } }
 
+        // Game data files the start-up needs, relative to app0. Without data\prein\save_data\puzzles.xml the game
+        // stopped right after reading the save (access violation at 0x14b21bd, the gatcha puzzle count; reproduced
+        // 2026-12-14): an incomplete dump, or an app0\data link that points at a folder that no longer has it.
+        static readonly string[] StartupFiles = {
+            @"data\prein\prein.xml", @"data\prein\save_data\puzzles.xml", @"data\prein\save_data\gatcha_prizes.xml" };
+
+        // The start-up files missing from the converted game's app0 (empty when all are there). A game read from
+        // app0.zar is not checked: the archive is read by the engine itself.
+        public static List<string> MissingGameFiles()
+        {
+            var missing = new List<string>();
+            var app0 = System.IO.Path.Combine(GameDir, "app0");
+            if (!Directory.Exists(app0) || File.Exists(System.IO.Path.Combine(GameDir, "app0.zar"))) return missing;
+            foreach (var name in StartupFiles)
+            {
+                var file = new FileInfo(System.IO.Path.Combine(app0, name));
+                try { if (!file.Exists || file.Length == 0) missing.Add(name); }
+                catch (Exception) { missing.Add(name); }
+            }
+            return missing;
+        }
+
         // Checks a dump folder or .zar archive (see DumpSource). Returns null when it is a supported dump.
         static string checkedPath, checkedResult;
         static DateTime checkedTime;
@@ -543,6 +565,8 @@ namespace PlayroomNative
                         }
                         catch (InvalidOperationException) { }
                     }
+                    foreach (var name in Game.MissingGameFiles())
+                        Console.Error.WriteLine("Game file missing: app0\\" + name + " (incomplete dump, or app0\\data points at another folder: choose the dump and press Update).");
                     using (var process = Game.Start(settings))
                     {
                         // Trophy notices need a message loop: it runs until the game ends.

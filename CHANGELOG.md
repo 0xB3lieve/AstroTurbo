@@ -1,6 +1,13 @@
 # Changelog
 
-## v0.3.13-preview — 2026-12-13
+## v0.3.14-preview — 2026-12-14
+
+v0.3.13-preview was withdrawn after players reported a crash at start (below); its changes come with this version. That crash was not caused by v0.3.13: the same crash is in a player's log of 2026-12-07.
+
+- **No crash at start when a game data file is missing.** Some games stopped right after reading the save with "memory access violation (0xC0000005)" (`rip` at guest `0x14b21bd`, `AstroPlayroom.exe+0x14c21bd`, read of `0xc0`). At start the game counts the 28 gatcha puzzle pieces (`gatcha_1` … `gatcha_28`, function `0x14b20d0`): it looks each one up in the puzzle table read from `data/prein/save_data/puzzles.xml` and reads its state without checking that it was found. Without that file the table is empty. Reproduced by running with a copy of the game data without `puzzles.xml`; a save without the pieces, or an all-zero save, does not crash. The patches `gatcha_count_call` and `gatcha_count_cave` in `Source/patches/PPSA01325.toml` count a missing piece as not collected; with them the same test starts and saves normally.
+- **Play checks the game files the start needs.** Before starting, the launcher checks that `app0\data\prein\prein.xml`, `…\save_data\puzzles.xml` and `…\save_data\gatcha_prizes.xml` exist (`Game.MissingGameFiles`); a missing one means an incomplete dump or an `app0\data` link to a folder that no longer has it. Play names the missing files and asks before starting; `--play` (RecompLauncher) prints them. Only file presence is checked; the save is not read. A game read from `app0.zar` is not checked.
+
+## v0.3.13-preview — 2026-12-13 (withdrawn)
 
 - **Hardware ray tracing Off no longer runs the game's ray tracing in shaders.** Off (`nativeRt` = `0`, and Auto on AMD Radeon and GTX cards) used to run the game's BVH walks emulated in compute shaders: very large shaders (70-87k SPIR-V words) that ran in every frame. Players' graphics cards stopped in them (`vkQueueSubmit failed: ErrorDeviceLost`, "the GPU has not reached tick"): an RTX 4070 Laptop GPU in the intro, the Labo and Cooling Springs, and an RX 6600 at the title screen, where the unfinished GPU work held four emulated walks. NVIDIA driver 592.00 also crashed while compiling them (`nvoglv64.dll`). Off now also sets `KYTY_RT_EMULATION=0`: the walks run empty and their rays miss, so some reflections go missing. `nativeRt` = `emulated` keeps the old shader path.
 - **Ray tracing on laptops with two graphics cards.** The launcher found the cards with `EnumDisplayDevices`, which lists only those that drive a display; on a laptop the NVIDIA GPU usually drives none. Next to a Radeon 890M an RTX 4070 Laptop GPU was not seen, so Auto turned ray tracing off as on an AMD-only PC. The launcher now also asks WMI (`Win32_VideoController`), which lists every present card; this also fixes the card name and the DLSS line on the home page of such laptops.
