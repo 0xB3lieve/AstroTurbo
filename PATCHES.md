@@ -15,6 +15,8 @@ replace, and the dump itself is never modified.
 | `nan_assert_continue` | `0x19097f0` | `cd 41` → `66 90` | continue after the `!pos.IsNan()` assert's debugger break at this one site | tested; superseded by `silence_asserts` |
 | `silence_asserts` | `0x1b3dd20` | `55 48 89 e5` → `31 c0 c3 90` | the assert reporter returns 0: no assert output and no debugger break at any of the 11,056 assert sites | tested |
 | `vipbot_release_status` | `0xa79ba0` | `55 48 89 e5` → `b0 01 c3 90` | the special bots' release check (2024 update) always answers "released"; offline only Sony's online lookup could set it. The bots still need the PS5 artifact | tested 2026-12-05 (bots, portal, trophies) |
+| `gatcha_count_call` | `0x14b21bd` | `48 8b 83 c0 …` → `e9 fe 49 a8 00`, `cc` x 9 | the start-up count of the gatcha puzzle pieces jumps to the cave instead of reading a piece's state unchecked | tested 2026-12-14 without `puzzles.xml` (cave then at `0x1f36b60`); at `0x1f36bc0` a normal start at 16:10 with DLSS Balanced and Like PS5 2026-12-16 |
+| `gatcha_count_cave` | `0x1f36bc0` | zero tail → 36-byte cave | a piece missing from the puzzle table, or without its state, counts as not collected | as above |
 
 "Tested" means used in the preliminary play sessions of 2026-11-28 (CPU Plaza, GPU Jungle, a Cooling Springs save);
 it is not a full-game verification.
@@ -35,7 +37,10 @@ as on the console.
 
 `timestep_cave` lives in the zero tail of the text segment (`0x1f36b00`–`0x1f38000`), which
 `Tools/prepare_eboot.py` (or its C# port in the launcher) makes file-backed in the build copy of `eboot.elf` before
-relinking.
+relinking. All code caves share that tail: `timestep_cave` `0x1f36b00`–`0x1f36b5b`, `camera_fov_cave` `0x1f36b80`–`0x1f36bb0`
+(16:10 file), `gatcha_count_cave` `0x1f36bc0`–`0x1f36be4`. The launcher joins the base file with a DLSS file and an aspect
+file, so a new cave must be free in all of them: `Tools/check_patches.py` checks every combination, and the release
+build runs it.
 
 ## Physics asserts
 

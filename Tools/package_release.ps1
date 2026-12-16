@@ -24,6 +24,8 @@ $zip = "$Root\Build\package\$name.zip"
 foreach ($need in "$B\core\relinker\relinker.exe", "$B\core\libs\libs\libkernel.prx") {
     if (-not (Test-Path $need)) { throw "missing: $need (build AnyKyty first: Tools\build_anykyty.ps1)" }
 }
+python -I "$Root\Tools\check_patches.py" | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'the game patches conflict (Tools\check_patches.py)' }
 $commit = (& git -C $Src rev-parse HEAD).Trim()
 $own = (& git -C $Root rev-parse HEAD).Trim()
 # The AnyKyty checkout may differ from the pinned commit only by the project's patches (Source\anykyty-patches).

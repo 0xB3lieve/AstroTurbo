@@ -128,6 +128,21 @@ namespace PlayroomNative
         // of PPSA01325.toml left out). "realtime": each frame moves by the time it took, at any frame rate.
         public bool FixedTimestep { get { return string.Equals(this["timestep"].Trim(), "fixed", StringComparison.OrdinalIgnoreCase); } }
 
+        // The Hardware ray tracing box: the default "1" (Auto) shows ticked, and unticked on an AMD card, where Auto is off.
+        public static bool NativeRtTicked(string value, bool amd)
+        {
+            value = value.Trim();
+            return amd ? value == "on" : value != "0" && value != "emulated";
+        }
+
+        // The setting after the box was shown. A box left as it was keeps the value: up to v0.3.14 saving turned Auto into
+        // Off on AMD cards (and on laptops whose NVIDIA card was not seen) without the player touching it.
+        public static string NativeRtFromBox(string value, bool ticked, bool shownForAmd, bool amd)
+        {
+            if (ticked == NativeRtTicked(value, shownForAmd)) return value;
+            return !ticked ? "0" : amd ? "on" : "1";
+        }
+
         // Name of the game patch file Source\patches\PPSA01325-aspect-<key>.toml, or null at 16:9 (no patch).
         public string AspectKey { get { return Aspect == "16:9" ? null : Aspect.Replace(':', 'x'); } }
 

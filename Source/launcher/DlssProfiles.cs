@@ -100,8 +100,8 @@ namespace PlayroomNative
         }
 
         // NVIDIA GTX cards (10 and 16 series) offer Vulkan ray queries without RT cores: the driver runs them in software,
-        // far too slowly for the game. On such a card (the chosen one, or the only kind present) ray tracing is computed
-        // in the game's shaders instead (KYTY_NATIVE_RT=0).
+        // far too slowly for the game. On such a card (the chosen one, or the only kind present) ray tracing is off
+        // (KYTY_NATIVE_RT=0, KYTY_RT_EMULATION=0).
         public static bool SoftwareRayTracing(string chosen)
         {
             bool gtx = false;
@@ -117,7 +117,7 @@ namespace PlayroomNative
 
         // The game runs on an AMD Radeon card (the chosen one, or no RTX/Arc card beside it). Native ray tracing is off
         // there unless the player turns it on: the AMD driver failed to create a ray tracing compute pipeline on an
-        // RX 6600 (vkCreateComputePipelines ErrorUnknown), and the shader path works on every card.
+        // RX 6600 (vkCreateComputePipelines ErrorUnknown).
         public static bool AmdRayTracing(string chosen)
         {
             bool radeon = false;

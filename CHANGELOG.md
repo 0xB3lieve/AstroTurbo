@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.15-preview — 2026-12-16
+
+- **16:10 works again.** In v0.3.14-preview every 16:10 game failed to convert: "The relinker stopped with code 2", "patch eboot.elf va=0x1f36b80 overlaps patch eboot.elf va=0x1f36b60" in the log (issue #28). The new `gatcha_count_cave` had been placed at `0x1f36b60`–`0x1f36b84`, over the first bytes of `camera_fov_cave` (`0x1f36b80`) in `PPSA01325-aspect-16x10.toml`. It now sits at `0x1f36bc0`. All 40 combinations the launcher can make (scene size, aspect ratio, game timing) were relinked.
+- **The patch files are checked in every combination.** `Tools/check_patches.py` joins them as the launcher does and stops on overlapping entries, names used twice and caves outside the free space. The release build runs it before anything else, and `Tools/package_release.ps1` runs it too.
+- **Hardware ray tracing stays on Auto when it is not touched.** On a PC with an AMD Radeon card the launcher draws the box unticked for Auto, and saving the settings (Play, closing the window, changing the language) then stored Off. On laptops with a Radeon integrated GPU and an NVIDIA RTX card, v0.3.12 did the same because it did not see the RTX card, so ray tracing stayed off after the update. A box that was not changed now keeps the stored value, `emulated` included. An Off that is already stored is kept, because it cannot be told from a player's own choice.
+- The home page text for GTX cards said that ray tracing is computed in the game's shaders; since v0.3.13 it is off there.
+
 ## v0.3.14-preview — 2026-12-14
 
 v0.3.13-preview was withdrawn after players reported a crash at start (below); its changes come with this version. That crash was not caused by v0.3.13: the same crash is in a player's log of 2026-12-07.

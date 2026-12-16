@@ -62,6 +62,7 @@ namespace PlayroomNative
         ComboBox resolution, aspect, window, fps, timestep, present, upscaleType, dlssMode, renderScale, outputFilter, pipelines, language, overlay, microphone,
             touchKey, uiLanguage, memoryMode;
         CheckBox hdr, stretch, touchpad, record, compileNotice, trophyNotice, mouseGyro, stickGyro, padAutoAssign, nativeRt, invertCameraX, invertCameraY;
+        bool nativeRtAmd;   // the ray tracing box was drawn for an AMD card
         NumericUpDown sensitivity, gyroScale, tiltDegrees;
         TrackBar triggerSlider, rumbleSlider, padHapticsSlider;
 
@@ -664,7 +665,8 @@ namespace PlayroomNative
             gpu = Field(new TextBox { Text = settings["gpu"] });
             Row(page, ref y, "a.gpu", gpu, 220, "a.gpu.d");
             var amdRt = GraphicsCards.AmdRayTracing(settings["gpu"]);
-            nativeRt = Check(amdRt ? "a.rt.amd" : "a.rt", amdRt ? settings["nativeRt"].Trim() == "on" : settings["nativeRt"] != "0");
+            nativeRtAmd = amdRt;
+            nativeRt = Check(amdRt ? "a.rt.amd" : "a.rt", Settings.NativeRtTicked(settings["nativeRt"], amdRt));
             if (GraphicsCards.SoftwareRayTracing(settings["gpu"]))
             {
                 nativeRt.Checked = false;
@@ -1038,9 +1040,7 @@ namespace PlayroomNative
             settings["padAutoAssign"] = padAutoAssign.Checked ? "1" : "0";
             settings["invertCameraX"] = invertCameraX.Checked ? "1" : "0";
             settings["invertCameraY"] = invertCameraY.Checked ? "1" : "0";
-            // On an AMD card a tick means "on" (the default "1" leaves it off there).
-            // An unticked box keeps "emulated" (set in the settings file or RecompLauncher) instead of turning it into "0".
-            settings["nativeRt"] = !nativeRt.Checked ? (settings["nativeRt"].Trim() == "emulated" ? "emulated" : "0") : GraphicsCards.AmdRayTracing(gpu.Text) ? "on" : "1";
+            if (nativeRt.Enabled) settings["nativeRt"] = Settings.NativeRtFromBox(settings["nativeRt"], nativeRt.Checked, nativeRtAmd, GraphicsCards.AmdRayTracing(gpu.Text));
             settings["language"] = ChoiceValue(language);
             settings["overlay"] = ChoiceValue(overlay);
             settings["pipelines"] = ChoiceValue(pipelines);
