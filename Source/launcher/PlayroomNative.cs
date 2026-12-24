@@ -1,10 +1,10 @@
-// PlayroomNative launcher: settings window, game start and conversion for Astro's Playroom (PPSA01325) on AnyKyty.
+// AstroTurbo launcher (from PlayroomNative): settings window, game start and conversion for Astro's Playroom (PPSA01325) on AnyKyty.
 // Written for the C# compiler that ships with Windows (.NET Framework 4.x, C# 5), so it builds and runs without
 // installing anything. Build: Tools\build_launcher.ps1. License: GPL-2.0-only (see LICENSE).
 //
-//   PlayroomNative.exe                     settings window with Play, Convert, Saves and Logs
-//   PlayroomNative.exe --play              start the game with the saved settings and wait for it (exit code = game's)
-//   PlayroomNative.exe --prepare [--game <dump folder>]
+//   AstroTurbo.exe                     settings window with Play, Convert, Saves and Logs
+//   AstroTurbo.exe --play              start the game with the saved settings and wait for it (exit code = game's)
+//   AstroTurbo.exe --prepare [--game <dump folder>]
 //                                          convert your dump without a window (install.ps1 -Yes), printing
 //                                          "progress <0..1> <text>" lines; exit code 0 when it worked
 //   --game <dump folder>                   also accepted with --play and by the window: saved as the dump location
@@ -37,7 +37,7 @@ namespace PlayroomNative
             new[] { "dumpDir", "" },
             new[] { "resolution", "auto" },          // auto | <width>x<height>     -> APS5_OUTPUT_RESOLUTION
             new[] { "window", "windowed" },          // windowed | fullscreen | borderless -> ANYPS5_FULLSCREEN
-            new[] { "fpsLimit", "0" },               // 0 (none) | 30 | 60 | ...     -> ANYPS5_FPS_LIMIT
+            new[] { "fpsLimit", "0" },               // 0 (60, like the PS5) | 30 | 120 | ... -> ANYPS5_FPS_LIMIT, ANYPS5_VBLANK_HZ above 60
             new[] { "timestep", "realtime" },        // realtime | fixed: game steps of 1/60 s as on PS5, at 60 FPS (game patch)
             new[] { "presentMode", "Mailbox" },      // Mailbox | Fifo (VSync) | Immediate -> KYTY_PRESENT_MODE
             new[] { "upscaleType", "original" },
@@ -94,6 +94,7 @@ namespace PlayroomNative
             {
                 throw new InvalidDataException("Cannot read " + path + ": " + error.Message);
             }
+            if (Values["fpsLimit"].Trim() == "60") Values["fpsLimit"] = "0";   // the same thing, a separate choice up to PlayroomNative v0.3.15
         }
 
         public Settings(Settings source)
@@ -233,7 +234,7 @@ namespace PlayroomNative
 
     static class Game
     {
-        public static string Root;      // folder of PlayroomNative.exe (the repository or the release folder)
+        public static string Root;      // folder of the launcher (the repository or the release folder)
         public static string GameDir { get { return System.IO.Path.Combine(Root, "Output", "anykyty"); } }
         public static string Exe { get { return System.IO.Path.Combine(GameDir, "AstroPlayroom.exe"); } }
         public static string LogDir { get { return System.IO.Path.Combine(Root, "Logs"); } }
@@ -323,12 +324,19 @@ namespace PlayroomNative
             // Fixed game steps of 1/60 s run in real time only at 60 frames per second.
             if (settings.FixedTimestep) env["ANYPS5_FPS_LIMIT"] = "60";
             else if (double.TryParse(settings["fpsLimit"], NumberStyles.Float, CultureInfo.InvariantCulture, out fps) && fps >= 0.5)
-                env["ANYPS5_FPS_LIMIT"] = fps.ToString(CultureInfo.InvariantCulture);
+            {
+                // The game shows one frame per refresh of the display it sees, 60 a second. It moves at least 1/120 s per
+                // frame, so more than 120 frames a second would make it run too fast: 120 is the highest rate offered.
+                if (fps > 60) env["ANYPS5_VBLANK_HZ"] = "120";
+                if (fps < 120) env["ANYPS5_FPS_LIMIT"] = fps.ToString(CultureInfo.InvariantCulture);
+            }
             var present = settings["presentMode"].Trim();
             foreach (var mode in new[] { "Mailbox", "Fifo", "Immediate" })
                 if (string.Equals(present, mode, StringComparison.OrdinalIgnoreCase)) env["KYTY_PRESENT_MODE"] = mode;
             env["PLAYROOM_UPSCALE"] = settings.UpscaleType;
             if (settings.UpscaleType == "dlss") env["PLAYROOM_DLSS_MODE"] = settings.DlssMode;
+            // DLSS model K, unless KYTY_DLSS_PRESET is already set outside the launcher.
+            if (settings.UpscaleType == "dlss" && string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("KYTY_DLSS_PRESET"))) env["KYTY_DLSS_PRESET"] = "K";
             env["PLAYROOM_FRAME_GENERATION"] = settings.FrameGeneration;
             var upscale = settings["upscale"].Trim().ToLowerInvariant();
             if (upscale == "fsr" || upscale == "cmaa2" || upscale == "rcas") env["ANYPS5_UPSCALE"] = upscale;
@@ -418,7 +426,8 @@ namespace PlayroomNative
 
         // Starts the game with its console output going to Logs\anykyty_run.log (HostProcess); the game keeps
         // running if the launcher window is closed.
-        public static Process Start(Settings settings)
+        // prepareOnly: the engine prepares every shader for this graphics card and driver, then closes without starting the game.
+        public static Process Start(Settings settings, bool prepareOnly = false)
         {
             if (!Converted) throw new InvalidOperationException("The game is not converted yet: press Convert first.");
             Directory.CreateDirectory(LogDir);
@@ -428,10 +437,27 @@ namespace PlayroomNative
             if (settings.UpscaleType == "dlss") env["KYTY_DLSS_FOLDER"] = DlssProfiles.ModelDirectory();
             if (settings.FrameGeneration != "off") env["PLAYROOM_STREAMLINE_DIR"] = DlssProfiles.FrameGenerationDirectory();
             var executable = DlssProfiles.Executable(settings);
+            if (prepareOnly)
+            {
+                telemetryDir = null;
+                env["ANYPS5_PREPARE_ONLY"] = "1";
+            }
             if (telemetryDir != null) Directory.CreateDirectory(telemetryDir);
             LastRecording = telemetryDir;
             var log = System.IO.Path.Combine(telemetryDir ?? LogDir, telemetryDir != null ? "run.log" : "anykyty_run.log");
             return HostProcess.Start(executable, GameDir, env, log);
+        }
+
+        // Whether the last start with prepareOnly reached the end (its window can be closed earlier).
+        public static bool ShadersPrepared()
+        {
+            try
+            {
+                using (var stream = new FileStream(System.IO.Path.Combine(LogDir, "anykyty_run.log"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var reader = new StreamReader(stream))
+                    return reader.ReadToEnd().Contains("[kyty-startup] prepare only: done");
+            }
+            catch (IOException) { return false; }
         }
 
         // "66", "66.0", "66,0" or "66%" -> 66.
@@ -493,14 +519,14 @@ namespace PlayroomNative
                 else if (arg == "--updated") updated = true;
                 else if (arg == "--report" && index + 1 < args.Length) reportFolder = Path.GetFullPath(args[++index]);
                 else if (arg == "--settings" && index + 1 < args.Length) settingsPath = Path.GetFullPath(args[++index]);
-                else if (arg == "--help" || arg == "/?") { Console.WriteLine("PlayroomNative.exe [--play | --prepare] [--game <dump folder>] [--settings <file>]"); return 0; }
+                else if (arg == "--help" || arg == "/?") { Console.WriteLine(Project.Name + ".exe [--play | --prepare] [--game <dump folder>] [--settings <file>]"); return 0; }
                 else { Console.Error.WriteLine("Unknown argument: " + args[index]); return 2; }
             }
             Settings settings;
             try { settings = new Settings(settingsPath); }
             catch (Exception error)
             {
-                if (!play && !prepare && !printEnv) MessageBox.Show(error.Message, "PlayroomNative", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!play && !prepare && !printEnv) MessageBox.Show(error.Message, Project.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 else Console.Error.WriteLine(error.Message);
                 return 3;
             }
@@ -557,13 +583,13 @@ namespace PlayroomNative
                         var problem = string.IsNullOrEmpty(settings["dumpDir"]) ? "no dump folder is set" : Game.CheckDump(settings["dumpDir"]);
                         if (problem == null)
                         {
-                            Console.WriteLine("The game was converted by an earlier PlayroomNative: converting it again for this version first (a few minutes; your dump is only read).");
+                            Console.WriteLine("The game was converted by an earlier version: converting it again first (about a minute; your dump is only read).");
                             L.Use(settings["uiLanguage"]);
                             Application.EnableVisualStyles();
                             var code = ConvertWindow.Run(settings["dumpDir"]);
                             if (code != 0) return code;
                         }
-                        else Console.Error.WriteLine("The game was converted by an earlier PlayroomNative and cannot be converted again (" + problem + "): starting the earlier conversion.");
+                        else Console.Error.WriteLine("The game was converted by an earlier version and cannot be converted again (" + problem + "): starting the earlier conversion.");
                     }
                     if (settings.UpscaleType == "dlss")
                     {

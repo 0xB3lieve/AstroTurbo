@@ -1,0 +1,1682 @@
+diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
+index f88df97870fbf4ddd41203bbefab3cd61af1aa5d..54e691bbc3cd078d09a1da0c41a572e377b8fc2c 100644
+--- a/core/libs/prx/libc/CMakeLists.txt
++++ b/core/libs/prx/libc/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Changed on 2026-12-24: Source/anykyty-patches/0024-playroom-game-code.patch.
+ if(BUILD_TESTING)
+     add_test_executable(guest_owned_memory_tests ${LIBS_INCLUDE_DIR}/tests/GuestOwnedMemory.cpp)
+     target_include_directories(guest_owned_memory_tests PRIVATE ${LIBS_INCLUDE_DIR})
+@@ -222,6 +223,14 @@ target_sources(libc PRIVATE
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/MemoryResource.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/GuestArena.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/GuestStacks.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/FrameHeaps.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/JobThreads.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/GameProgram.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/ParallelLoops.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/PairSearch.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/DrawLists.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/FrameStep.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/Reciprocals.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/GuestWriteWatch.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/Interfaces.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/GuestHeap.cpp
+diff --git a/core/libs/prx/libc/include/DrawLists.hpp b/core/libs/prx/libc/include/DrawLists.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee4c5b5445349ef47ff3eb8fbb6488a41d3a623f
+--- /dev/null
++++ b/core/libs/prx/libc/include/DrawLists.hpp
+@@ -0,0 +1,7 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_DRAWLISTS_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_DRAWLISTS_HPP
++
++// Before the game's own code runs: makes it cheaper for several threads to add objects to the same draw list.
++void QuickenDrawLists_nid_no_patch();
++
++#endif
+diff --git a/core/libs/prx/libc/include/FrameHeaps.hpp b/core/libs/prx/libc/include/FrameHeaps.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc46cced1f9d0e273fcd4d8f01595d846563f9ca
+--- /dev/null
++++ b/core/libs/prx/libc/include/FrameHeaps.hpp
+@@ -0,0 +1,7 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_FRAMEHEAPS_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_FRAMEHEAPS_HPP
++
++// Before the game's own code runs: makes requests to the per-frame heaps of Team Asobi's engine cheaper.
++void QuickenFrameHeaps_nid_no_patch();
++
++#endif
+diff --git a/core/libs/prx/libc/include/FrameStep.hpp b/core/libs/prx/libc/include/FrameStep.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3f4f7771c0451280c8ab311d257705cff5ab2e3
+--- /dev/null
++++ b/core/libs/prx/libc/include/FrameStep.hpp
+@@ -0,0 +1,7 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_FRAMESTEP_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_FRAMESTEP_HPP
++
++// Before the game's own code runs: a shorter step than 1/120 s for Astro's Playroom, only if ANYPS5_SHORTEST_STEP_US asks for it.
++void ShortenFrameStep_nid_no_patch();
++
++#endif
+diff --git a/core/libs/prx/libc/include/GameProgram.hpp b/core/libs/prx/libc/include/GameProgram.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5b71e4f29ca017d975a5ef10b43d1e7cd1904e8
+--- /dev/null
++++ b/core/libs/prx/libc/include/GameProgram.hpp
+@@ -0,0 +1,28 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GAMEPROGRAM_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_GAMEPROGRAM_HPP
++
++#ifdef _WIN32
++
++#include <cstddef>
++#include <cstdint>
++#include <span>
++#include <vector>
++
++// Finds functions of the game's own program in memory, before it runs, and puts others in their place.
++namespace GameProgram {
++
++struct Pattern {
++    std::span<const std::int16_t> bytes; // the start of a function, -1 for any byte
++    std::vector<std::uint8_t*> places;
++};
++
++void Find_nid_no_patch(std::span<Pattern> patterns);
++std::vector<void**> FindPointers_nid_no_patch(const void* value); // in the data
++std::uint64_t Hash_nid_no_patch(const std::uint8_t* code, std::size_t size, std::span<const std::size_t> addresses); // without the four bytes at each of these offsets
++bool Replace_nid_no_patch(std::uint8_t* function, const void* with); // the function starts with a jump then
++void* CallOriginal_nid_no_patch(const std::uint8_t* function, std::size_t movable); // a copy of the first bytes that jumps to the rest: before Replace
++
++}
++
++#endif
++#endif
+diff --git a/core/libs/prx/libc/include/JobThreads.hpp b/core/libs/prx/libc/include/JobThreads.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1070e8e14f3586a729ce9704801a8e3d13a105e
+--- /dev/null
++++ b/core/libs/prx/libc/include/JobThreads.hpp
+@@ -0,0 +1,11 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_JOBTHREADS_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_JOBTHREADS_HPP
++
++#include <cstdint>
++
++// Before the game's own code runs: fits the number of threads of its job system to this computer.
++void LimitJobThreads_nid_no_patch();
++
++std::uint32_t JobThreads_nid_no_patch(); // that number
++
++#endif
+diff --git a/core/libs/prx/libc/include/PairSearch.hpp b/core/libs/prx/libc/include/PairSearch.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc27a5f8a49f54edcaf9d45d5aa84faf675d28d5
+--- /dev/null
++++ b/core/libs/prx/libc/include/PairSearch.hpp
+@@ -0,0 +1,8 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_PAIRSEARCH_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_PAIRSEARCH_HPP
++
++// Before the game's own code runs: replaces the physics' search for pairs of objects that may touch. After
++// BalanceParallelLoops.
++void QuickenPairSearch_nid_no_patch();
++
++#endif
+diff --git a/core/libs/prx/libc/include/ParallelLoops.hpp b/core/libs/prx/libc/include/ParallelLoops.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..716f5e8e5067c46236cce5d15d74b450ab60ce54
+--- /dev/null
++++ b/core/libs/prx/libc/include/ParallelLoops.hpp
+@@ -0,0 +1,14 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_PARALLELLOOPS_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_PARALLELLOOPS_HPP
++
++#include <cstdint>
++
++// Before the game's own code runs: lets the threads of the physics share the work of a loop evenly.
++void BalanceParallelLoops_nid_no_patch();
++
++// Calls function(context, 0..count-1) on the threads of the game's job system and waits for all of them. Only for threads
++// that already work for it. 0: this game has no such loop.
++std::uint32_t ParallelThreads_nid_no_patch();
++void RunParallel_nid_no_patch(void (*function)(void*, std::uint32_t), void* context, std::uint32_t count);
++
++#endif
+diff --git a/core/libs/prx/libc/include/Reciprocals.hpp b/core/libs/prx/libc/include/Reciprocals.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..80c5ab9ddaed825a11b5a82be634db1794c1ce2c
+--- /dev/null
++++ b/core/libs/prx/libc/include/Reciprocals.hpp
+@@ -0,0 +1,7 @@
++#ifndef CORE_LIBS_PRX_LIBC_INCLUDE_RECIPROCALS_HPP
++#define CORE_LIBS_PRX_LIBC_INCLUDE_RECIPROCALS_HPP
++
++// Before the game's own code runs, on AMD processors: puts the game's own instructions for quick reciprocals back.
++void RestoreReciprocals_nid_no_patch();
++
++#endif
+diff --git a/core/libs/prx/libc/src/DrawLists.cpp b/core/libs/prx/libc/src/DrawLists.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c41da5ee1fac2d97608de6854c8cdbb9e7f1225d
+--- /dev/null
++++ b/core/libs/prx/libc/src/DrawLists.cpp
+@@ -0,0 +1,136 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/DrawLists.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++#include <windows.h>
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++// Team Asobi's engine lets all threads of its job system collect the visible objects of a frame, thousands of them, in one
++// list per layer. For each object the game waits twice until all earlier writes of the thread have arrived (mfence), and
++// moves three counters forward one after the other: entries, places in the list and the number of draws. They lie in the
++// same cache line, and while a thread waits between two of them, another one takes the line away. Here the number of draws
++// and of entries move in one step, right next to the places in the list, and without the waiting: each of these steps
++// already is a barrier on this kind of processor.
++// ANYPS5_DRAW_LISTS=0 keeps the game's code.
++
++namespace {
++
++struct Entry {
++    std::uint8_t unused[0x70];
++    std::uint16_t draws;
++    std::uint8_t unused2[6];
++};
++static_assert(sizeof(Entry) == 0x78);
++
++struct Place {
++    Entry entry;
++    std::uint64_t unused;
++};
++static_assert(sizeof(Place) == 0x80);
++
++struct Layer {
++    std::uint8_t unused[0x98];
++    Place* entries;
++    const Entry** list;
++    std::uint64_t drawsAndEntries; // two counters of four bytes
++    std::int32_t listed;
++    std::int32_t capacity;
++};
++static_assert(offsetof(Layer, drawsAndEntries) == 0xa8 && offsetof(Layer, listed) == 0xb0 && offsetof(Layer, capacity) == 0xb4);
++
++constexpr std::uint64_t ONE_ENTRY = 1ull << 32;
++
++void APS5_VABI AddCopy(Layer* layer, const Entry* entry) {
++    std::atomic_ref counters(layer->drawsAndEntries);
++    const auto index = static_cast<std::int32_t>(counters.fetch_add(ONE_ENTRY + entry->draws) >> 32);
++    const auto capacity = layer->capacity;
++    if (index >= capacity) {
++        counters.fetch_sub(ONE_ENTRY + entry->draws);
++        return;
++    }
++    const auto place = std::atomic_ref(layer->listed).fetch_add(1);
++    auto* copy = &layer->entries[index].entry;
++    std::memcpy(copy, entry, sizeof(Entry));
++    if (place < capacity) {
++        layer->list[place] = copy;
++        return;
++    }
++    std::atomic_ref(layer->listed).fetch_sub(1);
++    counters.fetch_sub(entry->draws);
++}
++
++void APS5_VABI AddExisting(Layer* layer, const Entry* entry) {
++    const auto place = std::atomic_ref(layer->listed).fetch_add(1);
++    if (place >= layer->capacity) {
++        std::atomic_ref(layer->listed).fetch_sub(1);
++        return;
++    }
++    layer->list[place] = entry;
++    std::atomic_ref(layer->drawsAndEntries).fetch_add(entry->draws);
++}
++
++struct Part { // of the function that adds one object
++    std::size_t begin;
++    std::size_t size;
++    std::uint64_t hash;
++    std::array<std::uint8_t, 16> arguments; // puts the layer and the entry in the first two argument registers
++    std::size_t argumentsSize;
++    const void* function;
++    std::size_t next; // where the game goes on
++};
++
++constexpr std::int16_t START[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00, 0x49, 0x89, 0xf2, 0x48, 0x8b, 0x35, -1, -1, -1, -1,
++    0x48, 0x8b, 0x06, 0x48, 0x89, 0x45, 0xd0, 0x41, 0x80, 0xba, 0xfa, 0x01, 0x00, 0x00, 0x00};
++
++}
++
++void QuickenDrawLists_nid_no_patch() {
++    if (const char* text = std::getenv("ANYPS5_DRAW_LISTS"); text != nullptr && std::strcmp(text, "0") == 0) return;
++    const std::array<Part, 3> parts = {
++        Part{0x1c1, 0x51, 0x856fb888fdd04b36ull, {0x4b, 0x8d, 0x3c, 0x37, 0x48, 0x89, 0xde}, 7, reinterpret_cast<const void*>(&AddExisting), 0x160}, // lea rdi, [r15 + r14] / mov rsi, rbx
++        Part{0x4b7, 0xed, 0x0a6f05bbedb5e594ull, {0x49, 0x8d, 0x3c, 0x07, 0x48, 0x8d, 0xb5, 0x50, 0xff, 0xff, 0xff}, 11, reinterpret_cast<const void*>(&AddCopy), 0x390}, // lea rdi, [r15 + rax] / lea rsi, [rbp - 0xb0]
++        Part{0x6d1, 0xc6, 0x770bb4f55e0776e7ull, {0x49, 0x8d, 0xbc, 0x24, 0x4c, 0xff, 0xff, 0xff, 0x48, 0x8d, 0xb5, 0x50, 0xff, 0xff, 0xff}, 15, reinterpret_cast<const void*>(&AddCopy), 0x5c0}, // lea rdi, [r12 - 0xb4] / lea rsi, [rbp - 0xb0]
++    };
++    std::array<GameProgram::Pattern, 1> pattern = {GameProgram::Pattern{START, {}}};
++    GameProgram::Find_nid_no_patch(pattern);
++    if (pattern[0].places.size() != 1) return;
++    auto* function = pattern[0].places[0];
++    for (const auto& part : parts)
++        if (GameProgram::Hash_nid_no_patch(function + part.begin, part.size, {}) != part.hash) return;
++    const auto& last = parts.back();
++    const auto size = last.begin + last.size;
++    DWORD before = 0;
++    if (!VirtualProtect(function, size, PAGE_EXECUTE_READWRITE, &before)) return;
++    for (const auto& part : parts) {
++        auto* at = function + part.begin;
++        const auto add = [&at](const void* data, std::size_t bytes) {
++            std::memcpy(at, data, bytes);
++            at += bytes;
++        };
++        const std::uint8_t loadTarget[] = {0x48, 0xb8}; // mov rax, target
++        const std::uint8_t callTarget[] = {0xff, 0xd0};
++        const std::uint8_t jump[] = {0xe9};
++        add(part.arguments.data(), part.argumentsSize);
++        add(loadTarget, sizeof(loadTarget));
++        add(&part.function, sizeof(part.function));
++        add(callTarget, sizeof(callTarget));
++        add(jump, sizeof(jump));
++        const auto distance = static_cast<std::int32_t>(function + part.next - (at + 4));
++        add(&distance, sizeof(distance));
++        std::memset(at, 0xcc, static_cast<std::size_t>(function + part.begin + part.size - at));
++    }
++    VirtualProtect(function, size, before, &before);
++    FlushInstructionCache(GetCurrentProcess(), function, size);
++    APS5_LOG_OUT("draw lists: %zu places replaced", parts.size());
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/FrameHeaps.cpp b/core/libs/prx/libc/src/FrameHeaps.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4864573695c98620a8def785b6572a49fe305306
+--- /dev/null
++++ b/core/libs/prx/libc/src/FrameHeaps.cpp
+@@ -0,0 +1,193 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/FrameHeaps.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++// Team Asobi's engine hands out the memory a frame needs from a few large heaps: a request moves one shared counter
++// forward with a compare-and-swap. Eight threads that build ray tracing trees at the same time ask thousands of times per
++// frame, and nearly all of the time a request takes is the counter's cache line on its way from one core to another. The
++// game reads the counter first and then changes it, so the line travels twice, and once more after a lost race. The same
++// function with the line fetched for writing at the start hands out the same addresses in the same order, sooner.
++// Giving each thread a piece of the heap of its own removes the race altogether but costs more than it saves: the data of
++// one frame then lies spread over more pages, and all of those are watched for writes.
++// ANYPS5_FRAME_HEAPS=0 keeps the game's function.
++// The builder of the ray tracing trees is the exception: it makes most of the requests, thousands per frame, nearly all of
++// them for a few bytes, and everything one build asks for lies together anyway. So a build takes larger pieces from the heap
++// and divides them on its own; what is left of the last one goes back if nobody else has asked in the meantime.
++// ANYPS5_TREE_MEMORY=0 switches that off.
++
++namespace {
++
++constexpr std::array<std::uint8_t, 107> GAME_FUNCTION = {
++    0x4c, 0x8b, 0x47, 0x18, 0x49, 0x89, 0xd1, 0x4c, 0x8d, 0x5c, 0x32, 0xff, 0x49, 0xf7, 0xd9, 0x4a, 0x8d, 0x4c, 0x02, 0xff, 0x4c, 0x89, 0xc0, 0x4c, 0x21, 0xc9, 0x4d,
++    0x8d, 0x14, 0x0b, 0xf0, 0x4c, 0x0f, 0xb1, 0x57, 0x18, 0x48, 0x8b, 0x47, 0x18, 0x74, 0x20, 0x48, 0xff, 0xca, 0x90, 0x90, 0x90, 0x48, 0x8d, 0x0c, 0x02, 0x49, 0x89,
++    0xc0, 0x4c, 0x21, 0xc9, 0x49, 0x8d, 0x34, 0x0b, 0xf0, 0x48, 0x0f, 0xb1, 0x77, 0x18, 0x48, 0x8b, 0x47, 0x18, 0x75, 0xe6, 0x48, 0x8b, 0x57, 0x10, 0x48, 0x03, 0x57,
++    0x28, 0x4c, 0x29, 0xc1, 0x48, 0x39, 0xd0, 0x73, 0x07, 0x4c, 0x01, 0xc1, 0x48, 0x89, 0xc8, 0xc3, 0x4c, 0x87, 0x47, 0x18, 0x31, 0xc9, 0x48, 0x89, 0xc8, 0xc3};
++
++constexpr std::array<std::uint8_t, 74> NEW_FUNCTION = {
++    0x0f, 0x0d, 0x4f, 0x18,             //    prefetchw [rdi + 0x18]
++    0x49, 0x89, 0xd1,                   //    mov r9, rdx
++    0x4c, 0x8d, 0x5c, 0x32, 0xff,       //    lea r11, [rdx + rsi - 1]
++    0x49, 0xf7, 0xd9,                   //    neg r9
++    0x48, 0xff, 0xca,                   //    dec rdx
++    0x48, 0x8b, 0x47, 0x18,             //    mov rax, [rdi + 0x18]
++    0x48, 0x8d, 0x0c, 0x02,             // 1: lea rcx, [rdx + rax]
++    0x49, 0x89, 0xc0,                   //    mov r8, rax
++    0x4c, 0x21, 0xc9,                   //    and rcx, r9            the result
++    0x4d, 0x8d, 0x14, 0x0b,             //    lea r10, [r11 + rcx]
++    0xf0, 0x4c, 0x0f, 0xb1, 0x57, 0x18, //    lock cmpxchg [rdi + 0x18], r10
++    0x75, 0xea,                         //    jne 1b
++    0x48, 0x8b, 0x57, 0x10,             //    mov rdx, [rdi + 0x10]
++    0x48, 0x03, 0x57, 0x28,             //    add rdx, [rdi + 0x28]
++    0x49, 0x39, 0xd2,                   //    cmp r10, rdx
++    0x73, 0x04,                         //    jae 2f
++    0x48, 0x89, 0xc8, 0xc3,             //    mov rax, rcx / ret
++    0x4c, 0x87, 0x47, 0x18,             // 2: xchg [rdi + 0x18], r8   full: takes the request back
++    0x31, 0xc0, 0xc3};                  //    xor eax, eax / ret
++
++// In front of it: mov rax, gs:[a slot of the thread] / test rax, rax / jne to the end, where a jump to RequestInBuild is.
++constexpr std::size_t SLOT = 5;
++constexpr std::array<std::uint8_t, 14> IN_BUILD = {0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x85, 0xc0, 0x75, static_cast<std::uint8_t>(NEW_FUNCTION.size())};
++constexpr std::array<std::uint8_t, 6> JUMP = {0xff, 0x25, 0, 0, 0, 0};
++static_assert(NEW_FUNCTION.size() <= GAME_FUNCTION.size() && IN_BUILD.size() + NEW_FUNCTION.size() + JUMP.size() + sizeof(void*) <= GAME_FUNCTION.size());
++
++struct Heap {
++    void* const* functions; // the third one is the request
++    std::uint64_t unused;
++    std::uint64_t begin;
++    std::uint64_t next;
++    std::uint64_t unused2;
++    std::uint64_t size;
++};
++
++struct Build { // one that runs on this thread
++    Heap* heap;
++    std::uint64_t at;
++    std::uint64_t end;
++    std::uint64_t piece;
++};
++
++constexpr std::uint64_t FIRST_PIECE = 0x1000;
++constexpr std::uint64_t LARGEST_PIECE = 0x10000;
++constexpr std::uint64_t LARGEST_REQUEST = 0x400;
++
++unsigned long slotOffset = 0;
++
++std::uint64_t Request(Heap* heap, std::uint64_t size, std::uint64_t alignment) {
++    std::atomic_ref next(heap->next);
++    __builtin_prefetch(&heap->next, 1);
++    auto old = next.load(std::memory_order_relaxed);
++    std::uint64_t result = 0;
++    do result = (old + alignment - 1) & ~(alignment - 1);
++    while (!next.compare_exchange_weak(old, result + size));
++    if (result + size < heap->begin + heap->size) return result;
++    next.store(old);
++    return 0;
++}
++
++std::uint64_t APS5_VABI RequestInBuild(Heap* heap, std::uint64_t size, std::uint64_t alignment) {
++    auto& build = *reinterpret_cast<Build*>(__readgsqword(slotOffset));
++    if (heap == build.heap && size <= LARGEST_REQUEST) {
++        auto result = (build.at + alignment - 1) & ~(alignment - 1);
++        if (result + size > build.end) {
++            const auto piece = Request(heap, build.piece, std::max<std::uint64_t>(alignment, 64));
++            if (piece == 0) return Request(heap, size, alignment);
++            build.end = piece + build.piece;
++            build.piece = std::min(build.piece * 2, LARGEST_PIECE);
++            result = piece;
++        }
++        build.at = result + size;
++        return result;
++    }
++    return Request(heap, size, alignment);
++}
++
++using BuildTree = std::uint64_t (APS5_VABI*)(void*, Heap* const*, void*, void*, std::int64_t, std::int64_t, void*);
++
++BuildTree gameBuildTree = nullptr;
++const void* gameRequest = nullptr;
++
++std::uint64_t APS5_VABI BuildTreeWithPieces(void* a, Heap* const* heaps, void* c, void* d, std::int64_t e, std::int64_t f, void* g) {
++    auto* heap = heaps[0];
++    if (heap == nullptr || heap->functions[2] != gameRequest) return gameBuildTree(a, heaps, c, d, e, f, g);
++    Build build{heap, 0, 0, FIRST_PIECE};
++    const auto outer = __readgsqword(slotOffset); // this thread waited for another build and took this one meanwhile
++    __writegsqword(slotOffset, reinterpret_cast<std::uint64_t>(&build));
++    const auto result = gameBuildTree(a, heaps, c, d, e, f, g);
++    __writegsqword(slotOffset, outer);
++    if (auto end = build.end; end != 0) std::atomic_ref(heap->next).compare_exchange_strong(end, build.at);
++    return result;
++}
++
++constexpr std::int16_t BUILD_TREE[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x08, 0x05, 0x00, 0x00, 0x48, 0x89, 0x8d, 0x70, 0xfc, 0xff, 0xff,
++    0x48, 0x8b, 0x0d, -1, -1, -1, -1, 0x48, 0x8b, 0x01, 0x48, 0x89, 0x45, 0xd0, 0x31, 0xc0, 0x48, 0x89, 0x85, 0x20, 0xfd, 0xff, 0xff, 0x45, 0x85, 0xc9, 0x0f, 0x8e, -1, -1, -1, -1, 0x4c, 0x8b, 0x26};
++constexpr std::size_t MOVABLE = 20;
++
++// The thread's slot has to be one of the first 64, those lie in the thread's own block at a fixed place.
++bool PrepareBuilds(const void* request) {
++    if (const char* text = std::getenv("ANYPS5_TREE_MEMORY"); text != nullptr && std::strcmp(text, "0") == 0) return false;
++    std::array<GameProgram::Pattern, 1> pattern = {GameProgram::Pattern{BUILD_TREE, {}}};
++    GameProgram::Find_nid_no_patch(pattern);
++    if (pattern[0].places.size() != 1) return false;
++    const auto slot = TlsAlloc();
++    if (slot >= 64) return false;
++    slotOffset = 0x1480 + 8 * slot;
++    gameRequest = request;
++    gameBuildTree = reinterpret_cast<BuildTree>(GameProgram::CallOriginal_nid_no_patch(pattern[0].places[0], MOVABLE));
++    return gameBuildTree != nullptr && GameProgram::Replace_nid_no_patch(pattern[0].places[0], reinterpret_cast<const void*>(&BuildTreeWithPieces));
++}
++
++}
++
++void QuickenFrameHeaps_nid_no_patch() {
++    if (const char* text = std::getenv("ANYPS5_FRAME_HEAPS"); text != nullptr && std::strcmp(text, "0") == 0) return;
++    auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
++    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
++    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
++    const auto* section = IMAGE_FIRST_SECTION(headers);
++    std::uint8_t* place = nullptr;
++    for (WORD i = 0; i < headers->FileHeader.NumberOfSections; ++i, ++section) {
++        if (std::strncmp(reinterpret_cast<const char*>(section->Name), ".elf", 4) != 0 || (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
++        auto* at = image + section->VirtualAddress;
++        MEMORY_BASIC_INFORMATION memory{};
++        if (section->Misc.VirtualSize < GAME_FUNCTION.size() || VirtualQuery(at, &memory, sizeof(memory)) == 0 || memory.State != MEM_COMMIT || memory.RegionSize < section->Misc.VirtualSize) continue;
++        for (const auto* end = at + section->Misc.VirtualSize - GAME_FUNCTION.size(); at <= end; at += 16) { // functions start at multiples of 16
++            if (at[0] != GAME_FUNCTION[0] || std::memcmp(at, GAME_FUNCTION.data(), GAME_FUNCTION.size()) != 0) continue;
++            if (place != nullptr) return;
++            place = at;
++        }
++    }
++    DWORD before = 0;
++    if (place == nullptr || !VirtualProtect(place, GAME_FUNCTION.size(), PAGE_EXECUTE_READWRITE, &before)) return;
++    const bool builds = PrepareBuilds(place);
++    auto* at = place;
++    const auto add = [&at](const auto& code) { at = std::copy(code.begin(), code.end(), at); };
++    if (builds) {
++        add(IN_BUILD);
++        std::memcpy(place + SLOT, &slotOffset, sizeof(std::uint32_t));
++    }
++    add(NEW_FUNCTION);
++    if (builds) {
++        add(JUMP);
++        const auto target = reinterpret_cast<std::uintptr_t>(&RequestInBuild);
++        std::memcpy(at, &target, sizeof(target));
++        at += sizeof(target);
++    }
++    std::memset(at, 0xcc, static_cast<std::size_t>(place + GAME_FUNCTION.size() - at));
++    VirtualProtect(place, GAME_FUNCTION.size(), before, &before);
++    FlushInstructionCache(GetCurrentProcess(), place, GAME_FUNCTION.size());
++    APS5_LOG_OUT("frame heaps: request function of %zu bytes replaced%s", GAME_FUNCTION.size(), builds ? ", tree builds divide pieces of their own" : "");
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/FrameStep.cpp b/core/libs/prx/libc/src/FrameStep.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dfde601f263cb1176b30e4822bbde84f7bc856b
+--- /dev/null
++++ b/core/libs/prx/libc/src/FrameStep.cpp
+@@ -0,0 +1,47 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/FrameStep.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++// The game moves on by the time that the last frame took: a patch in the converted program measures it and keeps it between
++// 1/120 and 1/30 of a second. With more than 120 frames per second every frame then moves the game further than time has
++// passed, at 240 it runs at twice its speed. ANYPS5_SHORTEST_STEP_US=2000 lowers the shortest step, but the game does not
++// bear that: walking keeps its exact speed, but from about 5 ms down Astro jumps 6 cm instead of 1 m, and slides are faster.
++// So nothing changes without the variable, and the right way to play is at most 120 frames per second.
++
++namespace {
++
++// The start of the patch: the time since the last frame, then mov ecx, 8333 / cmp rax, rcx / cmovb rax, rcx / mov ecx, 33333 / cmp rax, rcx / cmova rax, rcx
++constexpr std::int16_t MEASURE[] = {0x57, 0xe8, -1, -1, -1, -1, 0x5f, 0x48, 0x8b, 0x0d, -1, -1, -1, -1, 0x48, 0x89, 0x05, -1, -1, -1, -1, 0x48, 0x29, 0xc8, 0x0f, 0x86, -1, -1, -1, -1,
++    0xb9, 0x8d, 0x20, 0x00, 0x00, 0x48, 0x39, 0xc8, 0x48, 0x0f, 0x42, 0xc1, 0xb9, 0x35, 0x82, 0x00, 0x00, 0x48, 0x39, 0xc8, 0x48, 0x0f, 0x47, 0xc1};
++constexpr std::size_t SHORTEST = 31;
++constexpr long PATCHED = 8333;
++
++}
++
++void ShortenFrameStep_nid_no_patch() {
++    const char* text = std::getenv("ANYPS5_SHORTEST_STEP_US");
++    const auto step = static_cast<std::uint32_t>(std::clamp(text != nullptr ? std::strtol(text, nullptr, 10) : PATCHED, 500l, PATCHED));
++    if (step == PATCHED) return;
++    std::array<GameProgram::Pattern, 1> pattern = {GameProgram::Pattern{MEASURE, {}}};
++    GameProgram::Find_nid_no_patch(pattern);
++    if (pattern[0].places.size() != 1) return;
++    auto* place = pattern[0].places[0] + SHORTEST;
++    DWORD before = 0;
++    if (!VirtualProtect(place, sizeof(step), PAGE_EXECUTE_READWRITE, &before)) return;
++    std::memcpy(place, &step, sizeof(step));
++    VirtualProtect(place, sizeof(step), before, &before);
++    FlushInstructionCache(GetCurrentProcess(), place, sizeof(step));
++    APS5_LOG_OUT("frame step: at least %u us instead of %ld", step, PATCHED);
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/GameProgram.cpp b/core/libs/prx/libc/src/GameProgram.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e21a7ca27e0cbc9726237b5742bf4e74507745a
+--- /dev/null
++++ b/core/libs/prx/libc/src/GameProgram.cpp
+@@ -0,0 +1,97 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/GameProgram.hpp"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <cstring>
++
++namespace GameProgram {
++
++namespace {
++
++constexpr std::size_t JUMP = 14;
++
++void WriteJump(std::uint8_t* at, const void* target) { // jmp [rip + 0]
++    constexpr std::uint8_t code[] = {0xff, 0x25, 0, 0, 0, 0};
++    std::memcpy(at, code, sizeof(code));
++    std::memcpy(at + sizeof(code), &target, sizeof(target));
++}
++
++template<typename Visit>
++void ForSections(DWORD wanted, DWORD unwanted, Visit visit) {
++    auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
++    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
++    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
++    for (const auto& section : std::span(IMAGE_FIRST_SECTION(headers), headers->FileHeader.NumberOfSections)) {
++        if (std::strncmp(reinterpret_cast<const char*>(section.Name), ".elf", 4) != 0 || (section.Characteristics & wanted) != wanted || (section.Characteristics & unwanted) != 0) continue;
++        auto* begin = image + section.VirtualAddress;
++        const std::size_t size = std::min<std::size_t>(section.Misc.VirtualSize, section.SizeOfRawData);
++        bool readable = true;
++        for (const auto* at = begin; at < begin + size && readable;) {
++            MEMORY_BASIC_INFORMATION memory{};
++            readable = VirtualQuery(at, &memory, sizeof(memory)) != 0 && memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
++            at = static_cast<const std::uint8_t*>(memory.BaseAddress) + memory.RegionSize;
++        }
++        if (readable) visit(begin, size);
++    }
++}
++
++}
++
++void Find_nid_no_patch(std::span<Pattern> patterns) {
++    ForSections(IMAGE_SCN_MEM_EXECUTE, 0, [&](std::uint8_t* begin, std::size_t size) {
++        constexpr std::size_t REACH = 64;
++        if (size < REACH) return;
++        for (auto* at = begin; at <= begin + size - REACH; at += 16) { // functions start at multiples of 16
++            for (auto& pattern : patterns) {
++                if (at[0] != pattern.bytes[0]) continue;
++                std::size_t i = 1;
++                while (i < pattern.bytes.size() && (pattern.bytes[i] < 0 || at[i] == pattern.bytes[i])) ++i;
++                if (i == pattern.bytes.size()) pattern.places.push_back(at);
++            }
++        }
++    });
++}
++
++std::vector<void**> FindPointers_nid_no_patch(const void* value) {
++    std::vector<void**> places;
++    ForSections(IMAGE_SCN_MEM_WRITE, IMAGE_SCN_MEM_EXECUTE, [&](std::uint8_t* begin, std::size_t size) {
++        auto** at = reinterpret_cast<void**>(begin);
++        for (auto** end = at + size / sizeof(void*); at < end; ++at)
++            if (*at == value) places.push_back(at);
++    });
++    return places;
++}
++
++std::uint64_t Hash_nid_no_patch(const std::uint8_t* code, std::size_t size, std::span<const std::size_t> addresses) {
++    std::uint64_t hash = 0xcbf29ce484222325ull;
++    for (std::size_t i = 0; i < size; ++i) {
++        const bool address = std::any_of(addresses.begin(), addresses.end(), [i](std::size_t at) { return i - at < 4; });
++        hash = (hash ^ (address ? 0u : code[i])) * 0x100000001b3ull;
++    }
++    return hash;
++}
++
++bool Replace_nid_no_patch(std::uint8_t* function, const void* with) {
++    DWORD before = 0;
++    if (!VirtualProtect(function, JUMP, PAGE_EXECUTE_READWRITE, &before)) return false;
++    WriteJump(function, with);
++    VirtualProtect(function, JUMP, before, &before);
++    FlushInstructionCache(GetCurrentProcess(), function, JUMP);
++    return true;
++}
++
++void* CallOriginal_nid_no_patch(const std::uint8_t* function, std::size_t movable) {
++    auto* copy = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, movable + JUMP, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++    if (copy == nullptr) return nullptr;
++    std::memcpy(copy, function, movable);
++    WriteJump(copy + movable, function + movable);
++    DWORD before = 0;
++    return VirtualProtect(copy, movable + JUMP, PAGE_EXECUTE_READ, &before) ? copy : nullptr;
++}
++
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/GuestStacks.cpp b/core/libs/prx/libc/src/GuestStacks.cpp
+index 7107521112c3c823d1270f420823275f817782ca..34e8a4b03aff0f68497b57adbe33ba158b8bd077 100644
+--- a/core/libs/prx/libc/src/GuestStacks.cpp
++++ b/core/libs/prx/libc/src/GuestStacks.cpp
+@@ -1,5 +1,12 @@
+ // Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch.
+ #include "prx/libc/include/GuestStacks.hpp"
++#include "prx/libc/include/DrawLists.hpp"
++#include "prx/libc/include/FrameHeaps.hpp"
++#include "prx/libc/include/FrameStep.hpp"
++#include "prx/libc/include/JobThreads.hpp"
++#include "prx/libc/include/PairSearch.hpp"
++#include "prx/libc/include/Reciprocals.hpp"
++#include "prx/libc/include/ParallelLoops.hpp"
+ #include "prx/libc/include/Shutdown.hpp"
+ 
+ #include <chrono>
+@@ -142,6 +149,13 @@ void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
+ #ifdef _WIN32
+ [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* arguments, void (APS5_VABI* entry)(void*)) {
+ #ifdef _WIN32
++    LimitJobThreads_nid_no_patch();
++    QuickenFrameHeaps_nid_no_patch();
++    BalanceParallelLoops_nid_no_patch();
++    QuickenPairSearch_nid_no_patch();
++    QuickenDrawLists_nid_no_patch();
++    ShortenFrameStep_nid_no_patch();
++    RestoreReciprocals_nid_no_patch(); // last: the others recognize functions by their bytes
+ #endif
+     if (entry == nullptr) throw std::invalid_argument("Guest main stack requires an entry point");
+     const auto host = CurrentBounds();
+diff --git a/core/libs/prx/libc/src/JobThreads.cpp b/core/libs/prx/libc/src/JobThreads.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..70658f63814b15b128a4299c3925e9c080228647
+--- /dev/null
++++ b/core/libs/prx/libc/src/JobThreads.cpp
+@@ -0,0 +1,130 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/JobThreads.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string_view>
++#include <vector>
++
++// Games built with Intel's Threading Building Blocks for the PS5 have its default number of threads compiled in: 12, for
++// the console's free logical processors. Idle threads of that library search each other's queues for work over and over,
++// so on a processor with fewer cores than that they get in the way of the threads that do have work, and of the engine's
++// own. The library hands the same work to however many threads there are, so the number only decides how fast it goes.
++// ANYPS5_JOB_THREADS=N sets another number, 0 keeps the game's.
++
++namespace {
++
++constexpr std::uint32_t CONSOLE_THREADS = 12;
++
++std::uint32_t CoreCount() {
++    DWORD size = 0;
++    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size);
++    std::vector<std::uint8_t> buffer(size);
++    if (size == 0 || !GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &size)) return CONSOLE_THREADS;
++    DWORD_PTR process = 0;
++    DWORD_PTR system = 0;
++    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || process == 0) process = ~DWORD_PTR{0};
++    std::uint32_t cores = 0;
++    for (DWORD at = 0; at < size;) {
++        const auto* item = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
++        if ((item->Processor.GroupMask[0].Mask & process) != 0) ++cores;
++        at += item->Size;
++    }
++    return cores;
++}
++
++std::uint32_t WantedThreads() {
++    if (const char* text = std::getenv("ANYPS5_JOB_THREADS"); text != nullptr && text[0] != '\0') {
++        const auto value = std::strtoul(text, nullptr, 10);
++        return value == 0 ? CONSOLE_THREADS : static_cast<std::uint32_t>(std::clamp(value, 2ul, 64ul));
++    }
++    return std::clamp(CoreCount(), 4u, CONSOLE_THREADS);
++}
++
++std::int32_t Read32(const std::uint8_t* at) {
++    std::int32_t value;
++    std::memcpy(&value, at, sizeof(value));
++    return value;
++}
++
++bool Readable(const std::uint8_t* begin, std::size_t size) {
++    for (const auto* at = begin; at < begin + size;) {
++        MEMORY_BASIC_INFORMATION memory{};
++        if (VirtualQuery(at, &memory, sizeof(memory)) == 0 || memory.State != MEM_COMMIT || (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_EXECUTE)) != 0) return false;
++        at = static_cast<const std::uint8_t*>(memory.BaseAddress) + memory.RegionSize;
++    }
++    return true;
++}
++
++// `static const int threads = 12;` as it is compiled into each place that asks for it:
++//   cmp byte [known], 0 / mov REG, 12 / ... / mov REG, 12 / mov byte [known], 1
++void FindThreadCounts(std::uint8_t* code, std::size_t size, std::vector<std::uint8_t*>& places, const std::uint8_t*& known) {
++    constexpr std::size_t REACH = 48;
++    if (size < REACH) return;
++    const auto* end = code + size - REACH;
++    for (auto* at = code; at < end; ++at) {
++        at = static_cast<std::uint8_t*>(std::memchr(at, 0x80, static_cast<std::size_t>(end - at)));
++        if (at == nullptr) return;
++        if (at[1] != 0x3d || at[6] != 0 || (at[7] & 0xf8) != 0xb8 || Read32(at + 8) != static_cast<std::int32_t>(CONSOLE_THREADS)) continue;
++        const auto* flag = at + 7 + Read32(at + 2);
++        for (std::size_t i = 17; i + 7 <= REACH; ++i) {
++            auto* set = at + i;
++            if (set[0] != 0xc6 || set[1] != 0x05 || set[6] != 1 || set + 7 + Read32(set + 2) != flag) continue;
++            if ((set[-5] & 0xf8) != 0xb8 || Read32(set - 4) != static_cast<std::int32_t>(CONSOLE_THREADS)) break;
++            if (known != nullptr && known != flag) {
++                places.clear();
++                return;
++            }
++            known = flag;
++            places.push_back(at + 8);
++            places.push_back(set - 4);
++            break;
++        }
++    }
++}
++
++}
++
++std::uint32_t JobThreads_nid_no_patch() {
++    static const auto wanted = WantedThreads();
++    return wanted;
++}
++
++void LimitJobThreads_nid_no_patch() {
++    const auto wanted = JobThreads_nid_no_patch();
++    if (wanted == CONSOLE_THREADS) return;
++    auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
++    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
++    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
++    const auto* section = IMAGE_FIRST_SECTION(headers);
++    std::vector<std::uint8_t*> places;
++    const std::uint8_t* known = nullptr;
++    bool library = false;
++    for (WORD i = 0; i < headers->FileHeader.NumberOfSections; ++i, ++section) {
++        if (std::strncmp(reinterpret_cast<const char*>(section->Name), ".elf", 4) != 0 || (section->Characteristics & IMAGE_SCN_MEM_READ) == 0) continue;
++        auto* begin = image + section->VirtualAddress;
++        const std::size_t size = section->Misc.VirtualSize;
++        if (!Readable(begin, size)) continue;
++        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) FindThreadCounts(begin, size, places, known);
++        else if (!library && (section->Characteristics & IMAGE_SCN_MEM_WRITE) == 0)
++            library = std::string_view(reinterpret_cast<const char*>(begin), size).find("TBB Warning: ") != std::string_view::npos;
++    }
++    if (!library || places.empty()) return;
++    for (auto* place : places) {
++        DWORD before = 0;
++        if (!VirtualProtect(place, 4, PAGE_EXECUTE_READWRITE, &before)) return;
++        std::memcpy(place, &wanted, sizeof(wanted));
++        VirtualProtect(place, 4, before, &before);
++    }
++    FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
++    APS5_LOG_OUT("job threads: %u instead of %u (%zu places)", wanted, CONSOLE_THREADS, places.size());
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/PairSearch.cpp b/core/libs/prx/libc/src/PairSearch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c81ee81e637a284481c30097e102088886a6e070
+--- /dev/null
++++ b/core/libs/prx/libc/src/PairSearch.cpp
+@@ -0,0 +1,395 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/PairSearch.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/ParallelLoops.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++#include <windows.h>
++#include <immintrin.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <tuple>
++#include <vector>
++
++// Sony's PhysicsEffects library keeps the boxes around all objects in trees, one tree per kind of object, and finds the
++// objects that may touch by going through two trees (or twice through the same one) at the same time. The original puts
++// every pair of nodes on a stack, takes it off again, and only then finds out that the two boxes do not overlap; and one
++// thread does a whole pair of trees, while most of the work is in one or two of them. Here the four pairs of children of
++// two nodes are compared at once, only those that overlap go on the stack, and the threads share a large pair of trees.
++// The comparison is the original's, instruction for instruction, and so are the pairs it finds. Their order differs, but it
++// already depended on the threads' timing: the game sorts them afterwards.
++// ANYPS5_PAIR_SEARCH=0 keeps the game's functions, 1 searches on one thread, CHECK compares the results of both.
++
++namespace {
++
++struct Node {
++    __m128i minimumCell; // positions: whole cells and the rest
++    __m128 minimum;
++    __m128i maximumCell;
++    __m128 maximum;
++    std::uint32_t object;
++    std::uint32_t parent;
++    std::array<std::uint16_t, 2> partners; // objects that never touch this one
++    std::array<std::uint32_t, 2> children; // of an object: the groups it is in, the groups it touches
++    std::uint32_t unused[2];
++    std::uint16_t height;
++    std::uint8_t motion;
++    std::uint8_t flags;
++};
++static_assert(sizeof(Node) == 0x60 && offsetof(Node, object) == 0x40 && offsetof(Node, partners) == 0x48 && offsetof(Node, children) == 0x4c && offsetof(Node, motion) == 0x5e && offsetof(Node, flags) == 0x5f);
++
++constexpr std::uint8_t OBJECT = 4;
++constexpr std::uint8_t MOVED = 8;
++
++struct Tree {
++    std::uint8_t unused[0x158];
++    std::uint32_t used;
++    std::uint8_t unused2[0x168 - 0x15c];
++    const Node* nodes;
++};
++static_assert(offsetof(Tree, used) == 0x158 && offsetof(Tree, nodes) == 0x168);
++
++struct Pair {
++    std::array<std::uint8_t, 2> motions;
++    std::uint8_t state; // the lower half is not set here
++    std::uint8_t unused[5];
++    std::uint8_t kind;
++    std::uint8_t unused2[3];
++    std::uint32_t objects;
++};
++static_assert(sizeof(Pair) == 16 && offsetof(Pair, kind) == 8 && offsetof(Pair, objects) == 12);
++
++using Filter = bool (APS5_VABI*)(std::uint32_t, std::uint32_t, void*);
++using SearchOne = std::uint32_t (APS5_VABI*)(const Tree*, std::uint32_t, std::uint32_t, Pair*, std::int32_t*, std::int32_t, Filter, void*);
++using SearchTwo = std::uint32_t (APS5_VABI*)(const Tree*, std::uint32_t, const Tree*, std::uint32_t, Pair*, std::int32_t*, std::int32_t, Filter, void*);
++
++constexpr std::uint32_t FULL = 0x80880006;
++
++struct Search {
++    const Node* nodesA;
++    const Node* nodesB;
++    float cellsPerUnit;
++    Pair* pairs;
++    std::int32_t* count;
++    std::int32_t maximum;
++    Filter filter;
++    void* user;
++    std::atomic<std::uint32_t> error;
++};
++
++const float* scale = nullptr; // set by the game when it starts
++SearchOne originalOne = nullptr;
++SearchTwo originalTwo = nullptr;
++bool parallel = true;
++
++struct Item {
++    const Node* a;
++    const Node* b;
++};
++
++class Found { // of one thread
++public:
++    explicit Found(Search& owner) : search(owner) {}
++    ~Found() { Flush(); }
++    Found(const Found&) = delete;
++    Found& operator=(const Found&) = delete;
++
++    void Add(const Node& a, const Node& b) {
++        const auto kinds = static_cast<std::uint8_t>(0x18 - ((b.motion & 0x7f) * 5 + (a.motion & 0x7f)));
++        if (((0xbfafbeu >> (kinds & 31)) & 1) == 0) return;
++        if ((b.children[0] & a.children[1]) == 0 || (a.children[0] & b.children[1]) == 0) return;
++        for (const auto x : a.partners)
++            for (const auto y : b.partners)
++                if (x == y && x != 0xffff) return;
++        if (search.filter != nullptr && !search.filter(a.object, b.object, search.user)) return;
++        const bool inOrder = a.object < b.object;
++        const auto& first = inOrder ? a : b;
++        const auto& second = inOrder ? b : a;
++        items[count++] = {first.motion, second.motion, static_cast<std::uint8_t>(std::max(a.flags & 3, b.flags & 3)), (second.object << 16) | (first.object & 0xffff)};
++        if (count == items.size()) Flush();
++    }
++
++private:
++    struct Result {
++        std::uint8_t first;
++        std::uint8_t second;
++        std::uint8_t kind;
++        std::uint32_t objects;
++    };
++
++    void Flush() {
++        if (count == 0) return;
++        const auto begin = std::atomic_ref(*search.count).fetch_add(static_cast<std::int32_t>(count));
++        for (std::uint32_t i = 0; i < count; ++i) {
++            const auto at = begin + static_cast<std::int32_t>(i);
++            if (at >= search.maximum) {
++                search.error.store(FULL, std::memory_order_relaxed);
++                break;
++            }
++            auto& pair = search.pairs[at];
++            pair.state = static_cast<std::uint8_t>((pair.state & 0xf) | 0x10);
++            pair.kind = items[i].kind;
++            pair.motions = {items[i].first, items[i].second};
++            pair.objects = items[i].objects;
++        }
++        count = 0;
++    }
++
++    Search& search;
++    std::uint32_t count = 0;
++    std::array<Result, 32> items;
++};
++
++struct Boxes { // of one node twice or of two nodes
++    __m256i minimumCell;
++    __m256 minimum;
++    __m256i maximumCell;
++    __m256 maximum;
++};
++
++__attribute__((always_inline)) inline Boxes Twice(const Node& node) {
++    return {_mm256_broadcastsi128_si256(node.minimumCell), _mm256_broadcast_ps(&node.minimum), _mm256_broadcastsi128_si256(node.maximumCell), _mm256_broadcast_ps(&node.maximum)};
++}
++
++__attribute__((always_inline)) inline Boxes Both(const Node& x, const Node& y) {
++    return {_mm256_inserti128_si256(_mm256_castsi128_si256(x.minimumCell), y.minimumCell, 1), _mm256_insertf128_ps(_mm256_castps128_ps256(x.minimum), y.minimum, 1),
++            _mm256_inserti128_si256(_mm256_castsi128_si256(x.maximumCell), y.maximumCell, 1), _mm256_insertf128_ps(_mm256_castps128_ps256(x.maximum), y.maximum, 1)};
++}
++
++// Bits 0..2 and 4..6: the directions in which the boxes do not overlap.
++__attribute__((always_inline)) inline unsigned Apart(const Boxes& a, const Boxes& b, __m256 cellsPerUnit) {
++    const auto below = _mm256_cmp_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a.maximumCell, b.minimumCell)), _mm256_mul_ps(_mm256_sub_ps(b.minimum, a.maximum), cellsPerUnit), _CMP_LT_OS);
++    const auto above = _mm256_cmp_ps(_mm256_mul_ps(cellsPerUnit, _mm256_sub_ps(b.maximum, a.minimum)), _mm256_cvtepi32_ps(_mm256_sub_epi32(a.minimumCell, b.maximumCell)), _CMP_LT_OS);
++    return static_cast<unsigned>(_mm256_movemask_ps(_mm256_or_ps(above, below))) & 0x77;
++}
++
++constexpr std::size_t DEPTH = 1024;
++
++// The pair is worth looking at: at least one side moved, the boxes overlap. Adds the pairs of children for which that holds
++// as well to `next`, or to the results if both are objects.
++template<bool Same>
++__attribute__((always_inline)) inline std::size_t Open(const Search& search, Found& found, const Item item, Item* next, __m256 cellsPerUnit) {
++    const Node& a = *item.a;
++    const Node& b = *item.b;
++    std::size_t count = 0;
++    const auto take = [&](const Node& x, const Node& y, bool overlap) {
++        const bool wanted = overlap && ((x.flags | y.flags) & MOVED) != 0;
++        const bool objects = (x.flags & y.flags & OBJECT) != 0;
++        next[count] = {&x, &y};
++        count += static_cast<std::size_t>(wanted && !objects);
++        if (wanted && objects) [[unlikely]] found.Add(x, y);
++    };
++    if (Same && item.a == item.b) {
++        const Node& first = search.nodesA[a.children[0]];
++        const Node& second = search.nodesA[a.children[1]];
++        for (const auto* child : {&first, &second}) {
++            next[count] = {child, child};
++            count += static_cast<std::size_t>((child->flags & (MOVED | OBJECT)) == MOVED);
++        }
++        take(first, second, (Apart(Twice(first), Twice(second), cellsPerUnit) & 0xf) == 0);
++    } else if ((a.flags & OBJECT) != 0) {
++        const Node& first = search.nodesB[b.children[0]];
++        const Node& second = search.nodesB[b.children[1]];
++        const auto apart = Apart(Twice(a), Both(first, second), cellsPerUnit);
++        take(a, first, (apart & 0x7) == 0);
++        take(a, second, (apart & 0x70) == 0);
++    } else if ((b.flags & OBJECT) != 0) {
++        const Node& first = search.nodesA[a.children[0]];
++        const Node& second = search.nodesA[a.children[1]];
++        const auto apart = Apart(Both(first, second), Twice(b), cellsPerUnit);
++        take(first, b, (apart & 0x7) == 0);
++        take(second, b, (apart & 0x70) == 0);
++    } else {
++        const Node& a1 = search.nodesA[a.children[0]];
++        const Node& a2 = search.nodesA[a.children[1]];
++        const Node& b1 = search.nodesB[b.children[0]];
++        const Node& b2 = search.nodesB[b.children[1]];
++        const auto both = Both(b1, b2);
++        const auto apart1 = Apart(Twice(a1), both, cellsPerUnit);
++        const auto apart2 = Apart(Twice(a2), both, cellsPerUnit);
++        take(a1, b1, (apart1 & 0x7) == 0);
++        take(a1, b2, (apart1 & 0x70) == 0);
++        take(a2, b1, (apart2 & 0x7) == 0);
++        take(a2, b2, (apart2 & 0x70) == 0);
++    }
++    return count;
++}
++
++template<bool Same>
++void Below(const Search& search, Found& found, const Item start) {
++    const auto cellsPerUnit = _mm256_set1_ps(search.cellsPerUnit);
++    std::array<Item, DEPTH> stack;
++    stack[0] = start;
++    for (std::size_t count = 1; count != 0;) {
++        const Item item = stack[--count];
++        if (count + 4 > stack.size()) [[unlikely]] Below<Same>(search, found, item);
++        else count += Open<Same>(search, found, item, &stack[count], cellsPerUnit);
++    }
++}
++
++constexpr std::uint32_t LARGE = 512; // nodes in both trees together
++constexpr std::size_t SHARES = 192;
++
++template<bool Same>
++struct Shared {
++    Search& search;
++    const Item* items;
++    std::uint32_t total;
++    alignas(64) std::atomic<std::uint32_t> next;
++};
++
++template<bool Same>
++void Share(void* context, std::uint32_t) {
++    auto& shared = *static_cast<Shared<Same>*>(context);
++    Found found(shared.search);
++    while (shared.next.load(std::memory_order_relaxed) < shared.total) {
++        const auto index = shared.next.fetch_add(1, std::memory_order_relaxed);
++        if (index < shared.total) Below<Same>(shared.search, found, shared.items[index]);
++    }
++}
++
++template<bool Same>
++std::uint32_t Run(Search& search, const Item start, std::uint32_t nodes) {
++    const Node& a = *start.a;
++    const Node& b = *start.b;
++    if (((a.flags | b.flags) & MOVED) == 0) return 0;
++    if (Same && start.a == start.b) {
++        if ((a.flags & OBJECT) != 0) return 0;
++    } else {
++        if ((Apart(Twice(a), Twice(b), _mm256_set1_ps(search.cellsPerUnit)) & 0x7) != 0) return 0;
++        if ((a.flags & b.flags & OBJECT) != 0) {
++            Found(search).Add(a, b);
++            return search.error.load(std::memory_order_relaxed);
++        }
++    }
++    const auto threads = parallel && nodes >= LARGE ? ParallelThreads_nid_no_patch() : 0;
++    if (threads < 2) {
++        Found found(search);
++        Below<Same>(search, found, start);
++    } else {
++        std::array<std::array<Item, SHARES * 4>, 2> lists;
++        std::size_t count = 1;
++        unsigned list = 0;
++        lists[0][0] = start;
++        {
++            Found found(search);
++            const auto cellsPerUnit = _mm256_set1_ps(search.cellsPerUnit);
++            while (count != 0 && count < SHARES) {
++                std::size_t more = 0;
++                for (std::size_t i = 0; i < count; ++i) more += Open<Same>(search, found, lists[list][i], &lists[list ^ 1][more], cellsPerUnit);
++                list ^= 1;
++                count = more;
++            }
++        }
++        if (count != 0) {
++            Shared<Same> shared{search, lists[list].data(), static_cast<std::uint32_t>(count), 0};
++            RunParallel_nid_no_patch(Share<Same>, &shared, std::min(threads, shared.total));
++        }
++    }
++    return search.error.load(std::memory_order_relaxed);
++}
++
++std::uint32_t APS5_VABI PairsOfOne(const Tree* tree, std::uint32_t a, std::uint32_t b, Pair* pairs, std::int32_t* count, std::int32_t maximum, Filter filter, void* user) {
++    if (tree->used == 0) return 0;
++    Search search{tree->nodes, tree->nodes, *scale, pairs, count, maximum, filter, user, 0};
++    return Run<true>(search, {&tree->nodes[a], &tree->nodes[b]}, tree->used);
++}
++
++std::uint32_t APS5_VABI PairsOfTwo(const Tree* treeA, std::uint32_t a, const Tree* treeB, std::uint32_t b, Pair* pairs, std::int32_t* count, std::int32_t maximum, Filter filter, void* user) {
++    if (treeA->used == 0 || treeB->used == 0) return 0;
++    Search search{treeA->nodes, treeB->nodes, *scale, pairs, count, maximum, filter, user, 0};
++    return Run<false>(search, {&treeA->nodes[a], &treeB->nodes[b]}, treeA->used + treeB->used);
++}
++
++// Both versions on the same input.
++void Compare(const Pair* pairs, std::int32_t begin, std::int32_t end, const std::vector<Pair>& expected, std::int32_t expectedCount, std::uint32_t error, std::uint32_t expectedError, const char* kind) {
++    static std::atomic<std::uint64_t> searches{0};
++    static std::atomic<std::uint64_t> total{0};
++    static std::atomic<std::uint64_t> wrong{0};
++    const auto values = [](const Pair* first, std::int32_t count) {
++        std::vector<std::tuple<std::uint32_t, std::uint8_t, std::uint8_t, std::uint8_t, std::uint8_t>> list;
++        for (std::int32_t i = 0; i < count; ++i) list.emplace_back(first[i].objects, first[i].motions[0], first[i].motions[1], first[i].kind, first[i].state >> 4);
++        std::sort(list.begin(), list.end());
++        return list;
++    };
++    total += static_cast<std::uint64_t>(expectedCount);
++    const bool same = error == expectedError && end - begin == expectedCount && (error != 0 || values(pairs + begin, expectedCount) == values(expected.data(), expectedCount));
++    if (!same) ++wrong;
++    if (const auto number = ++searches; !same || number % 5000 == 0)
++        APS5_LOG_OUT("pair search: %s, %d pairs instead of %d, error %x instead of %x; %llu searches, %llu pairs, %llu searches differ", kind, end - begin, expectedCount, error, expectedError, static_cast<unsigned long long>(number),
++                     static_cast<unsigned long long>(total.load()), static_cast<unsigned long long>(wrong.load()));
++}
++
++std::uint32_t APS5_VABI CheckOne(const Tree* tree, std::uint32_t a, std::uint32_t b, Pair* pairs, std::int32_t* count, std::int32_t maximum, Filter filter, void* user) {
++    std::vector<Pair> expected(static_cast<std::size_t>(maximum));
++    std::int32_t expectedCount = 0;
++    const auto expectedError = originalOne(tree, a, b, expected.data(), &expectedCount, maximum, filter, user);
++    const auto begin = *count;
++    const auto error = PairsOfOne(tree, a, b, pairs, count, maximum, filter, user);
++    Compare(pairs, begin, *count, expected, expectedCount, error, expectedError, "one tree");
++    return error;
++}
++
++std::uint32_t APS5_VABI CheckTwo(const Tree* treeA, std::uint32_t a, const Tree* treeB, std::uint32_t b, Pair* pairs, std::int32_t* count, std::int32_t maximum, Filter filter, void* user) {
++    std::vector<Pair> expected(static_cast<std::size_t>(maximum));
++    std::int32_t expectedCount = 0;
++    const auto expectedError = originalTwo(treeA, a, treeB, b, expected.data(), &expectedCount, maximum, filter, user);
++    const auto begin = *count;
++    const auto error = PairsOfTwo(treeA, a, treeB, b, pairs, count, maximum, filter, user);
++    Compare(pairs, begin, *count, expected, expectedCount, error, expectedError, "two trees");
++    return error;
++}
++
++struct Original {
++    std::size_t size;
++    std::array<std::size_t, 4> addresses;
++    std::size_t scale;
++    std::uint64_t hash;
++};
++
++constexpr std::int16_t START[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x48, 0x20, 0x00, 0x00};
++constexpr Original ONE = {0x53b, {0x1e, 0x73, 0x31f, 0x535}, 0x73, 0xa67c7529c50f130cull};
++constexpr Original TWO = {0x54b, {0x1e, 0x83, 0x2e0, 0x545}, 0x83, 0xacb2153d05f29ba7ull};
++
++const float* AddressAt(const std::uint8_t* at) { // relative to the next instruction
++    std::int32_t distance;
++    std::memcpy(&distance, at, sizeof(distance));
++    return reinterpret_cast<const float*>(at + 4 + distance);
++}
++
++}
++
++void QuickenPairSearch_nid_no_patch() {
++    const char* text = std::getenv("ANYPS5_PAIR_SEARCH");
++    const bool check = text != nullptr && std::strcmp(text, "CHECK") == 0;
++    if (text != nullptr && std::strcmp(text, "0") == 0) return;
++    if (text != nullptr && std::strcmp(text, "1") == 0) parallel = false;
++    if (!__builtin_cpu_supports("avx2")) return;
++    std::array<GameProgram::Pattern, 1> pattern = {GameProgram::Pattern{START, {}}};
++    GameProgram::Find_nid_no_patch(pattern);
++    std::uint8_t* one = nullptr;
++    std::uint8_t* two = nullptr;
++    for (auto* place : pattern[0].places) {
++        if (GameProgram::Hash_nid_no_patch(place, ONE.size, ONE.addresses) == ONE.hash) one = place;
++        else if (GameProgram::Hash_nid_no_patch(place, TWO.size, TWO.addresses) == TWO.hash) two = place;
++    }
++    if (one == nullptr || two == nullptr || AddressAt(one + ONE.scale) != AddressAt(two + TWO.scale)) return;
++    scale = AddressAt(one + ONE.scale);
++    if (check) {
++        originalOne = reinterpret_cast<SearchOne>(GameProgram::CallOriginal_nid_no_patch(one, std::size(START)));
++        originalTwo = reinterpret_cast<SearchTwo>(GameProgram::CallOriginal_nid_no_patch(two, std::size(START)));
++        if (originalOne == nullptr || originalTwo == nullptr) return;
++    }
++    if (!GameProgram::Replace_nid_no_patch(one, reinterpret_cast<const void*>(check ? CheckOne : PairsOfOne)) || !GameProgram::Replace_nid_no_patch(two, reinterpret_cast<const void*>(check ? CheckTwo : PairsOfTwo))) return;
++    APS5_LOG_OUT("pair search: replaced%s, %u threads", check ? " and checked" : "", parallel ? ParallelThreads_nid_no_patch() : 1);
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/ParallelLoops.cpp b/core/libs/prx/libc/src/ParallelLoops.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..775429dd4d10a7f1f289bce5b16a442a77c6d2d4
+--- /dev/null
++++ b/core/libs/prx/libc/src/ParallelLoops.cpp
+@@ -0,0 +1,176 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/ParallelLoops.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/JobThreads.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++
++// Sony's PhysicsEffects library divides the pairs of objects that may touch into four blocks per thread before it starts,
++// and every block has the same number of pairs. A pair can be two spheres or an animated model on a thousand triangles, so
++// one block often takes as long as all the others together, and most threads wait for it. Here the threads take a few pairs
++// at a time from one shared counter until none is left. Which thread looks at a pair makes no difference: each pair has its
++// own place for the result, and each thread keeps the working memory of the block it started with.
++// The other loops of the same kind (one call per block) are handed out by a counter as well.
++// ANYPS5_LOOP_CHUNK=N sets the number of pairs, 0 keeps the game's division.
++
++namespace {
++
++struct Block { // one per call: the pairs to look at, the working memory, the error code
++    std::uint32_t begin;
++    std::uint32_t count;
++    std::uint32_t memorySize;
++    std::uint32_t unused;
++    void* memory;
++    std::uint32_t error;
++    std::uint32_t unused2;
++};
++static_assert(sizeof(Block) == 0x20);
++
++struct Arguments {
++    std::uint64_t unused;
++    Block* blocks;
++    void* shared;
++    std::uint32_t unused2;
++    std::uint32_t blockSize;
++    std::uint64_t sharedSize;
++};
++static_assert(sizeof(Arguments) == 0x28);
++
++template<typename Context>
++using Function = void (APS5_VABI*)(Context*, std::uint32_t);
++
++struct Body {
++    Function<const Arguments> function;
++    Arguments arguments;
++    std::int32_t count;
++    std::int32_t unused;
++};
++static_assert(sizeof(Body) == 0x38);
++
++template<typename Context>
++struct OwnBody { // takes the place of Body: the function gets the address of what follows it
++    Function<Context> function;
++    Context context;
++    std::uint8_t unused[sizeof(Arguments) - sizeof(Context)];
++    std::int32_t count;
++    std::int32_t unused2;
++};
++
++using Loop = void (APS5_VABI*)(void*, const void*); // does not look at its first argument, the task manager
++
++Loop gameLoop = nullptr;
++Function<const Arguments> gameCollision = nullptr;
++std::uint32_t chunk = 2;
++std::uint32_t threads = 0;
++
++template<typename Context>
++void Run(Function<Context> function, const Context& context, std::uint32_t count) {
++    static_assert(sizeof(OwnBody<Context>) == sizeof(Body));
++    OwnBody<Context> body{function, context, {}, static_cast<std::int32_t>(count), 0};
++    gameLoop(nullptr, &body);
++}
++
++struct Work {
++    const Body* game;
++    std::uint32_t total;
++    alignas(64) std::atomic<std::uint32_t> next;
++};
++
++struct WorkReference {
++    Work* work;
++};
++
++void APS5_VABI TakePairs(WorkReference* reference, std::uint32_t index) {
++    auto& work = *reference->work;
++    auto& own = work.game->arguments.blocks[index];
++    Block block = own;
++    Arguments arguments = work.game->arguments;
++    arguments.blocks = &block;
++    std::uint32_t error = 0;
++    while (work.next.load(std::memory_order_relaxed) < work.total) {
++        block.begin = work.next.fetch_add(chunk, std::memory_order_relaxed);
++        if (block.begin >= work.total) break;
++        block.count = std::min(chunk, work.total - block.begin);
++        gameCollision(&arguments, 0);
++        if (block.error != 0) error = block.error;
++    }
++    own.error = error;
++}
++
++void APS5_VABI TakeCalls(WorkReference* reference, std::uint32_t) {
++    auto& work = *reference->work;
++    while (work.next.load(std::memory_order_relaxed) < work.total) {
++        const auto index = work.next.fetch_add(1, std::memory_order_relaxed);
++        if (index < work.total) work.game->function(&work.game->arguments, index);
++    }
++}
++
++void APS5_VABI BalancedLoop(void* manager, const Body* body) {
++    const auto count = static_cast<std::uint32_t>(std::max(body->count, 0));
++    if (count < 2) return gameLoop(manager, body);
++    if (body->function != gameCollision) {
++        if (count <= threads) return gameLoop(manager, body);
++        Work work{body, count, 0};
++        return Run(TakeCalls, WorkReference{&work}, threads);
++    }
++    const auto* blocks = body->arguments.blocks;
++    std::uint32_t total = 0;
++    for (std::uint32_t i = 0; i < count; ++i) {
++        if (blocks[i].begin != total) return gameLoop(manager, body);
++        total += blocks[i].count;
++    }
++    Work work{body, total, 0};
++    Run(TakePairs, WorkReference{&work}, std::min(count, threads));
++}
++
++struct HostCall {
++    void (*function)(void*, std::uint32_t);
++    void* context;
++};
++
++void APS5_VABI CallHost(HostCall* call, std::uint32_t index) {
++    call->function(call->context, index);
++}
++
++constexpr std::int16_t LOOP[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x18, 0x01, 0x00, 0x00, 0x4c, 0x8b, 0x25, -1, -1, -1, -1,
++    0x49, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x45, 0xd0, 0x44, 0x8b, 0x6e, 0x30, 0x45, 0x85, 0xed};
++constexpr std::int16_t COLLISION[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x48, 0x05, 0x00, 0x00, 0x48, 0x8b, 0x05, -1, -1, -1, -1,
++    0x48, 0x8b, 0x00, 0x48, 0x89, 0x45, 0xd0, 0x0f, 0xaf, 0x77, 0x1c, 0x48, 0x8b, 0x47, 0x10, 0x48, 0x8b, 0x57, 0x08};
++
++}
++
++std::uint32_t ParallelThreads_nid_no_patch() {
++    return threads;
++}
++
++void RunParallel_nid_no_patch(void (*function)(void*, std::uint32_t), void* context, std::uint32_t count) {
++    Run(CallHost, HostCall{function, context}, count);
++}
++
++void BalanceParallelLoops_nid_no_patch() {
++    std::array<GameProgram::Pattern, 2> patterns = {GameProgram::Pattern{LOOP, {}}, GameProgram::Pattern{COLLISION, {}}};
++    GameProgram::Find_nid_no_patch(patterns);
++    if (patterns[0].places.size() != 1 || patterns[1].places.size() != 1) return;
++    gameLoop = reinterpret_cast<Loop>(patterns[0].places[0]);
++    gameCollision = reinterpret_cast<Function<const Arguments>>(patterns[1].places[0]);
++    threads = JobThreads_nid_no_patch();
++    if (const char* text = std::getenv("ANYPS5_LOOP_CHUNK"); text != nullptr && text[0] != '\0') chunk = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 10));
++    if (chunk == 0) return;
++    const auto entries = GameProgram::FindPointers_nid_no_patch(patterns[0].places[0]); // the task manager's table of functions
++    DWORD before = 0;
++    if (entries.size() != 1 || !VirtualProtect(entries[0], sizeof(void*), PAGE_READWRITE, &before)) return;
++    *entries[0] = reinterpret_cast<void*>(&BalancedLoop);
++    VirtualProtect(entries[0], sizeof(void*), before, &before);
++    APS5_LOG_OUT("parallel loops: %u threads take %u pairs of objects at a time", threads, chunk);
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/Reciprocals.cpp b/core/libs/prx/libc/src/Reciprocals.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a22d96c8ec65d35ca9cf9a10116e30bda27ff50
+--- /dev/null
++++ b/core/libs/prx/libc/src/Reciprocals.cpp
+@@ -0,0 +1,268 @@
++#ifdef _WIN32
++
++#include "prx/libc/include/Reciprocals.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++
++#include <windows.h>
++#include <cpuid.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++
++// The PS5 has an AMD processor. The converter replaces its instructions for quick reciprocals and reciprocal square roots
++// (vrcpps, vrsqrtps, vrsqrtss), because Intel's give slightly different results: the game jumps to a piece of code that
++// saves a register, takes a root, divides, loads the register and jumps back. That costs about ten times as much, in the
++// middle of the busiest loops of the physics. An AMD processor can run what the game was made with.
++// The pieces say which registers they work on and contain a copy of the instructions that had to make room for the jump, so
++// the original can be written back from them alone; where that is not certain, only the piece becomes shorter.
++// ANYPS5_AMD_INSTRUCTIONS=0 keeps the converter's pieces.
++
++namespace {
++
++constexpr std::array<std::uint8_t, 8> SAVE = {0x48, 0x8d, 0xa4, 0x24, 0x70, 0xff, 0xff, 0xff}; // lea rsp, [rsp - 0x90]
++constexpr std::array<std::uint8_t, 8> LOAD = {0x48, 0x8d, 0xa4, 0x24, 0x90, 0x00, 0x00, 0x00}; // lea rsp, [rsp + 0x90]
++constexpr std::uint8_t ROOT = 0x51;
++constexpr std::uint8_t DIVIDE = 0x5e;
++constexpr std::uint8_t MOVE = 0x28;
++constexpr std::uint8_t MOVE_ONE = 0x10;
++constexpr std::uint8_t QUICK_ROOT = 0x52;
++constexpr std::uint8_t QUICK_RECIPROCAL = 0x53;
++constexpr std::uint8_t JUMP = 0xe9;
++constexpr std::uint8_t SHORT_JUMP = 0xeb;
++constexpr std::size_t JUMP_SIZE = 5;
++constexpr int ONES = -1; // instead of a register: the constant 1, 1, 1, 1
++
++struct Instruction {
++    std::array<std::uint8_t, 5> bytes{};
++    std::size_t size = 0;
++};
++
++struct Piece {
++    Instruction instruction;
++    const std::uint8_t* end = nullptr;
++};
++
++class Reader {
++public:
++    explicit Reader(const std::uint8_t* code) : at(code) {}
++
++    template <std::size_t Size>
++    void Expect(const std::array<std::uint8_t, Size>& bytes) {
++        valid = valid && std::memcmp(at, bytes.data(), Size) == 0;
++        at += Size;
++    }
++
++    void Expect(bool condition) { valid = valid && condition; }
++
++    // An instruction without VEX: prefix (0 for none), opcode, target, source
++    struct Operands {
++        int target;
++        int source;
++    };
++    Operands Plain(std::uint8_t prefix, std::uint8_t opcode) {
++        if (prefix != 0) Expect(*at++ == prefix);
++        const std::uint8_t rex = (*at & 0xf0) == 0x40 ? *at++ : 0;
++        Expect(at[0] == 0x0f && at[1] == opcode);
++        const auto operands = at[2];
++        at += 3;
++        const int target = (operands >> 3 & 7) | (rex & 4) << 1;
++        if (operands >> 6 == 3) return {target, (operands & 7) | (rex & 1) << 3};
++        Expect((operands & 0xc7) == 5);
++        std::int32_t distance = 0;
++        std::memcpy(&distance, at, sizeof(distance));
++        at += sizeof(distance);
++        constexpr std::array<float, 4> Ones = {1, 1, 1, 1};
++        Expect(valid && std::memcmp(at + distance, Ones.data(), sizeof(Ones)) == 0);
++        return {target, ONES};
++    }
++
++    struct VexOperands {
++        int target;
++        int upper;
++        int source;
++        std::uint8_t opcode;
++        std::uint8_t prefix;
++    };
++    VexOperands Vex() {
++        Expect(at[0] == 0xc4 && (at[1] & 0x5f) == 0x41 && at[4] >> 6 == 3);
++        const VexOperands result = {(at[4] >> 3 & 7) | ((at[1] & 0x80) != 0 ? 0 : 8), ~(at[2] >> 3) & 15, (at[4] & 7) | ((at[1] & 0x20) != 0 ? 0 : 8), at[3], static_cast<std::uint8_t>(at[2] & 7)};
++        at += 5;
++        return result;
++    }
++
++    const std::uint8_t* at;
++    bool valid = true;
++};
++
++Instruction Encode(std::uint8_t opcode, int target, int upper, int source, std::uint8_t prefix) {
++    const auto operands = static_cast<std::uint8_t>(0xc0 | (target & 7) << 3 | (source & 7));
++    const auto high = static_cast<std::uint8_t>((target & 8) != 0 ? 0 : 0x80);
++    const auto rest = static_cast<std::uint8_t>((~upper & 15) << 3 | prefix);
++    if (source < 8) return {{0xc5, static_cast<std::uint8_t>(high | rest), opcode, operands}, 4};
++    return {{0xc4, static_cast<std::uint8_t>(high | 0x41), rest, opcode, operands}, 5};
++}
++
++std::optional<Piece> Read(const std::uint8_t* code) {
++    Reader reader(code);
++    reader.Expect(SAVE);
++    const auto saved = reader.at[3] >> 3 & 7;
++    const auto slot = static_cast<std::uint8_t>(4 | saved << 3);
++    reader.Expect(std::array<std::uint8_t, 5>{0xf3, 0x0f, 0x7f, slot, 0x24});
++    if (!reader.valid) return std::nullopt;
++    Instruction instruction;
++    if (*reader.at == 0x66) { // 1 / source
++        const auto one = reader.Plain(0x66, MOVE);
++        const auto divide = reader.Plain(0, DIVIDE);
++        const auto move = reader.Vex();
++        reader.Expect(one.target == saved && one.source == ONES && divide.target == saved && divide.source != ONES);
++        reader.Expect(move.source == saved && move.opcode == MOVE && move.prefix == 0);
++        instruction = Encode(QUICK_RECIPROCAL, move.target, 0, divide.source, 0);
++    } else if (*reader.at == 0xc4) { // the same for the lowest number only, the others come from another register
++        const auto first = reader.Vex();
++        const auto one = reader.Plain(0x66, MOVE);
++        const auto divide = reader.Plain(0xf3, DIVIDE);
++        const auto move = reader.Plain(0xf3, MOVE_ONE);
++        reader.Expect(first.prefix == 2 && (first.opcode == ROOT || first.opcode == MOVE_ONE) && one.target == saved && one.source == ONES);
++        reader.Expect(divide.target == saved && divide.source == first.target && move.target == first.target && move.source == saved);
++        instruction = Encode(first.opcode == ROOT ? QUICK_ROOT : QUICK_RECIPROCAL, first.target, first.upper, first.source, 2);
++    } else { // 1 / root of source
++        const auto root = reader.Plain(0, ROOT);
++        const auto one = reader.Plain(0x66, MOVE);
++        const auto divide = reader.Plain(0, DIVIDE);
++        const auto move = reader.Vex();
++        reader.Expect(root.target == saved && root.source != ONES && one.source == ONES && divide.target == one.target && divide.source == saved);
++        reader.Expect(move.target == one.target && move.source == one.target && move.opcode == MOVE && move.prefix == 0);
++        instruction = Encode(QUICK_ROOT, one.target, 0, root.source, 0);
++    }
++    reader.Expect(std::array<std::uint8_t, 5>{0xf3, 0x0f, 0x6f, slot, 0x24});
++    reader.Expect(LOAD);
++    if (!reader.valid) return std::nullopt;
++    return Piece{instruction, reader.at};
++}
++
++// The size of a VEX instruction that does the same at any address, 0 for all others.
++std::size_t MovableSize(const std::uint8_t* code) {
++    const auto* at = code;
++    std::uint8_t map = 1;
++    if (*at == 0xc4) {
++        map = at[1] & 31;
++        at += 3;
++    } else if (*at == 0xc5) {
++        at += 2;
++    } else {
++        return 0;
++    }
++    const auto opcode = *at++;
++    if (map == 1 && opcode == 0x77) return static_cast<std::size_t>(at - code);
++    const auto operands = *at++;
++    const auto mode = operands >> 6;
++    if (mode != 3) {
++        const auto base = operands & 7;
++        if (mode == 0 && base == 5) return 0; // relative to the instruction
++        if (base == 4) {
++            const auto index = *at++;
++            if (mode == 0 && (index & 7) == 5) at += 4;
++        }
++        at += mode == 1 ? 1 : mode == 2 ? 4 : 0;
++    }
++    const bool constant = map == 3 || (map == 1 && (opcode == 0xc2 || (opcode >= 0xc4 && opcode <= 0xc6) || (opcode >= 0x70 && opcode <= 0x73)));
++    return static_cast<std::size_t>(at - code) + (constant ? 1 : 0);
++}
++
++const std::uint8_t* JumpTarget(const std::uint8_t* code) {
++    std::int32_t distance = 0;
++    std::memcpy(&distance, code + 1, sizeof(distance));
++    return code + JUMP_SIZE + distance;
++}
++
++struct Section {
++    std::uint8_t* begin = nullptr;
++    std::size_t size = 0;
++};
++
++Section Find(std::uint8_t* image, const char* name) {
++    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
++    const auto* section = IMAGE_FIRST_SECTION(headers);
++    for (int i = 0; i < headers->FileHeader.NumberOfSections; ++i, ++section)
++        if (std::strncmp(reinterpret_cast<const char*>(section->Name), name, sizeof(section->Name)) == 0) return {image + section->VirtualAddress, section->Misc.VirtualSize};
++    return {};
++}
++
++bool AmdProcessor() {
++    unsigned int a = 0;
++    unsigned int b = 0;
++    unsigned int c = 0;
++    unsigned int d = 0;
++    return __get_cpuid(0, &a, &b, &c, &d) != 0 && b == signature_AMD_ebx && c == signature_AMD_ecx && d == signature_AMD_edx;
++}
++
++// Everything between the protection changes writes only into the pages that hold the game's code.
++class Writable {
++public:
++    explicit Writable(Section section) : section(section) { open = VirtualProtect(section.begin, section.size, PAGE_EXECUTE_READWRITE, &before) != 0; }
++    ~Writable() {
++        if (!open) return;
++        VirtualProtect(section.begin, section.size, before, &before);
++        FlushInstructionCache(GetCurrentProcess(), section.begin, section.size);
++    }
++    Writable(const Writable&) = delete;
++    Writable& operator=(const Writable&) = delete;
++    bool open = false;
++
++private:
++    Section section;
++    DWORD before = 0;
++};
++
++bool SameProtection(Section section) {
++    MEMORY_BASIC_INFORMATION memory{};
++    return VirtualQuery(section.begin, &memory, sizeof(memory)) == sizeof(memory) && static_cast<std::uint8_t*>(memory.BaseAddress) + memory.RegionSize >= section.begin + section.size;
++}
++
++}
++
++void RestoreReciprocals_nid_no_patch() {
++    if (const char* text = std::getenv("ANYPS5_AMD_INSTRUCTIONS"); text != nullptr && std::strcmp(text, "0") == 0) return;
++    if (!AmdProcessor()) return;
++    auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
++    const auto code = Find(image, ".elf0");
++    const auto pieces = Find(image, ".amdstub");
++    if (code.begin == nullptr || pieces.begin == nullptr || !SameProtection(code) || !SameProtection(pieces)) return;
++    const Writable codeWritable(code);
++    const Writable piecesWritable(pieces);
++    if (!codeWritable.open || !piecesWritable.open) return;
++    constexpr std::size_t LargestPiece = 128;
++    std::size_t restored = 0;
++    std::size_t shortened = 0;
++    for (auto* at = pieces.begin; at + LargestPiece < pieces.begin + pieces.size;) {
++        const auto piece = std::memcmp(at, SAVE.data(), SAVE.size()) == 0 ? Read(at) : std::nullopt;
++        if (!piece) {
++            ++at;
++            continue;
++        }
++        const auto& instruction = piece->instruction;
++        const auto* end = piece->end;
++        while (const auto size = MovableSize(end)) end += size;
++        const auto copied = static_cast<std::size_t>(end - piece->end);
++        auto* home = *end == JUMP ? const_cast<std::uint8_t*>(JumpTarget(end)) - copied - instruction.size : nullptr;
++        if (home != nullptr && home >= code.begin && home + instruction.size + copied <= code.begin + code.size && *home == JUMP && JumpTarget(home) == at) {
++            std::memcpy(home, instruction.bytes.data(), instruction.size);
++            std::memcpy(home + instruction.size, piece->end, copied);
++            ++restored;
++        } else {
++            std::memcpy(at, instruction.bytes.data(), instruction.size);
++            auto* jump = at + instruction.size;
++            jump[0] = SHORT_JUMP;
++            jump[1] = static_cast<std::uint8_t>(piece->end - (jump + 2));
++            ++shortened;
++        }
++        at = const_cast<std::uint8_t*>(end);
++    }
++    APS5_LOG_OUT("AMD instructions: %zu back in place, %zu with a jump", restored, shortened);
++}
++
++#endif

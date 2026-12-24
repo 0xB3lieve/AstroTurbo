@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Astro's Playroom (PlayroomNative)",
-  "repo": "KakaoXI/PlayroomNative",
+  "name": "Astro's Playroom (AstroTurbo)",
+  "repo": "0xB3lieve/AstroTurbo",
   "inputs": [
     {
       "id": "game",
@@ -13,13 +13,13 @@
     { "id": "dlss", "label": "NVIDIA DLSS", "role": "runtime", "shared": "nvidia.dlss", "optional": true, "destination": "runtime/dlss/nvngx_dlss.dll" }
   ],
   "prepare": {
-    "program": ["PlayroomNative.exe"],
+    "program": ["AstroTurbo.exe"],
     "args": ["--prepare", "--game", "{input:game}"],
     "label": "Converting Astro's Playroom for Windows from your dump",
     "done": ["{install}/Output/anykyty/AstroPlayroom.exe"]
   },
   "start": {
-    "program": ["PlayroomNative.exe"],
+    "program": ["AstroTurbo.exe"],
     "args": ["--play"]
   },
   "config": [
@@ -72,11 +72,11 @@
     {
       "id": "fps",
       "label": "Frame rate limit",
-      "help": "The game speed follows real time at any limit. 30 FPS is the steadiest.",
+      "help": "120 FPS needs a display with 120 Hz or more. 30 FPS is the steadiest.",
       "group": "Graphics",
       "choices": [
-        { "label": "No limit (about 60)", "set": { "fpsLimit": "0" } },
-        { "label": "60 FPS", "set": { "fpsLimit": "60" } },
+        { "label": "60 FPS (like the PS5)", "set": { "fpsLimit": "0" } },
+        { "label": "120 FPS", "set": { "fpsLimit": "120" } },
         { "label": "30 FPS (steadiest)", "set": { "fpsLimit": "30" } }
       ],
       "defaults": { "fpsLimit": "0" }
@@ -425,7 +425,7 @@
   },
   "looks": {
     "allowed": false,
-    "reason": "The game runs in a second program (Output\\anykyty\\AstroPlayroom.exe) started by PlayroomNative.exe, so ReShade looks don't reach it."
+    "reason": "The game runs in a second program (Output\\anykyty\\AstroPlayroom.exe) started by AstroTurbo.exe, so ReShade looks don't reach it."
   },
   "actions": [
     { "id": "logs", "label": "Logs", "help": "Game and conversion logs to attach to a bug report.", "open": "logs" },

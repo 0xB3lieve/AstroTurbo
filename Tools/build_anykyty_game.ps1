@@ -61,6 +61,9 @@ Copy-Item "$Root\Source\input\anyps5-input.PPSA01325.ini" "$Out\" -Force
 
 # The game opens the console's system font sets; without them it stops at boot. Noto Sans (SIL OFL) substitutes
 # go in Output\anykyty\anyps5-fonts (see BUILD.md); Tools\fonts is used as a source when it exists.
+# The list of every shader the game can use; the engine prepares them all before the first start.
+New-Item -ItemType Directory -Force "$Out\assets\pipelines" | Out-Null
+Copy-Item "$Root\Source\package\pipelines\*.kpm" "$Out\assets\pipelines\" -Force
 if ((Test-Path "$Root\Tools\fonts") -and -not (Test-Path "$Out\anyps5-fonts")) { Copy-Item "$Root\Tools\fonts" "$Out\anyps5-fonts" -Recurse }
 if (-not (Get-ChildItem "$Out\anyps5-fonts\NotoSans-Regular.ttf" -ErrorAction SilentlyContinue)) { Write-Warning 'Noto Sans fonts missing in Output\anykyty\anyps5-fonts (see BUILD.md)' }
 "Done: $Out\AstroPlayroom.exe"

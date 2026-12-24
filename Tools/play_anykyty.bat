@@ -1,5 +1,5 @@
 @echo off
-rem PlayroomNative: start the AnyKyty build of Astro's Playroom (Output\anykyty, made by Tools\build_anykyty_game.ps1).
+rem Start the AnyKyty build of Astro's Playroom (Output\anykyty, made by Tools\build_anykyty_game.ps1).
 rem The console output is also written to Logs\anykyty_run.log.
 setlocal
 rem Left mouse drag with the cursor free = touchpad swipe (see Source\input\anyps5-input.PPSA01325.ini).

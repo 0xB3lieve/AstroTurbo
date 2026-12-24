@@ -1,5 +1,5 @@
 @echo off
-rem PlayroomNative: start the AnyKyty build with stutter telemetry (AnyKyty docs/user/ANYKYTY.md).
+rem Start the AnyKyty build with stutter telemetry (AnyKyty docs/user/ANYKYTY.md).
 rem Writes Logs\measure_<date>_<time>\videoout.jsonl and session.log; analyse with
 rem   python References\simnJS_AnyKyty\tools\kyty_pipeline_stalls.py <dir>\videoout.jsonl <dir>\session.log --top 10
 setlocal

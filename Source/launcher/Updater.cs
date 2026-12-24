@@ -11,7 +11,7 @@ namespace PlayroomNative
 {
     static class Updater
     {
-        const string ReleasesPage = "https://github.com/KakaoXI/PlayroomNative/releases/latest";
+        const string ReleasesPage = Project.Page + "/releases/latest";
 
         // The version of this package ("v0.3.1-preview"), from the first line of its README.txt; null in a source build.
         public static string Current()
@@ -21,7 +21,7 @@ namespace PlayroomNative
                 var readme = Path.Combine(Game.Root, "README.txt");
                 if (!File.Exists(readme)) return null;
                 var parts = (File.ReadLines(readme).FirstOrDefault() ?? "").Split(' ');
-                return parts.Length > 1 && parts[0] == "PlayroomNative" && parts[1].StartsWith("v", StringComparison.Ordinal) ? parts[1] : null;
+                return parts.Length > 1 && parts[0] == Project.Name && parts[1].StartsWith("v", StringComparison.Ordinal) ? parts[1] : null;
             }
             catch (Exception) { return null; }
         }

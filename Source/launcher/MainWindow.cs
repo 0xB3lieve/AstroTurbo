@@ -58,7 +58,7 @@ namespace PlayroomNative
         System.Windows.Forms.Timer tipTimer, tipSlide;
         int tipIndex, tipSlideStep;
         const int TipCount = 15;
-        Button play, convert, savesButton, logsButton, folderButton, zarButton, fullscreenButton;
+        Button play, convert, savesButton, logsButton, prepareButton, folderButton, zarButton, fullscreenButton;
         ComboBox resolution, aspect, window, fps, timestep, present, upscaleType, dlssMode, renderScale, outputFilter, pipelines, language, overlay, microphone,
             touchKey, uiLanguage, memoryMode;
         CheckBox hdr, stretch, touchpad, record, compileNotice, trophyNotice, mouseGyro, stickGyro, padAutoAssign, nativeRt, invertCameraX, invertCameraY;
@@ -72,7 +72,7 @@ namespace PlayroomNative
         static readonly string[][] Aspects = {
             new[] { "16:9", "16:9" }, new[] { "16:10", "16:10" }, new[] { "21:9", "21:9" }, new[] { "21:10", "21:10" } };
         static readonly string[][] Windows = { new[] { "windowed", "win.windowed" }, new[] { "fullscreen", "win.fullscreen" }, new[] { "borderless", "win.borderless" } };
-        static readonly string[][] FpsLimits = { new[] { "0", "fps.none" }, new[] { "60", "60 FPS" }, new[] { "30", "fps.30" } };
+        static readonly string[][] FpsLimits = { new[] { "0", "fps.60" }, new[] { "120", "fps.120" }, new[] { "30", "fps.30" } };
         static readonly string[][] Timesteps = { new[] { "realtime", "ts.realtime" }, new[] { "fixed", "ts.fixed" } };
         static readonly string[][] PresentModes = { new[] { "Mailbox", "vsync.off" }, new[] { "Fifo", "vsync.on" }, new[] { "Immediate", "vsync.tear" } };
         static readonly string[][] UpscaleTypes = { new[] { "original", "up.original" }, new[] { "dlss", "NVIDIA DLSS" } };
@@ -99,7 +99,7 @@ namespace PlayroomNative
         {
             this.settings = settings;
             L.Use(settings["uiLanguage"]);
-            Text = "PlayroomNative - Astro's Playroom";
+            Text = Project.Name + " - Astro's Playroom";
             Font = new Font("Segoe UI", 9.5f);
             AutoScaleMode = AutoScaleMode.Dpi;
             BackColor = CardBack;
@@ -282,7 +282,7 @@ namespace PlayroomNative
         {
             sidebar = new Pane { BackColor = Color.FromArgb(175, 5, 10, 30) };
             Controls.Add(sidebar);
-            var name = new Label { Text = "PlayroomNative", AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 17f) };
+            var name = new Label { Text = Project.Name, AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 17f) };
             name.Location = new Point(20, 22);
             sidebar.Controls.Add(name);
             var tag = new Label { Text = L.S("app.subtitle"), BackColor = Color.Transparent, ForeColor = Muted, Font = new Font("Segoe UI", 8.5f), AutoSize = false };
@@ -340,7 +340,7 @@ namespace PlayroomNative
             play.Font = new Font("Segoe UI Black", 20f);
             play.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 140, 255);
             play.FlatAppearance.MouseDownBackColor = AccentDark;
-            play.Click += delegate { Play(); };
+            play.Click += delegate { Play(false); };
             home.Controls.Add(play);
             AcceptButton = play;
             status = new Label { BackColor = Color.Transparent, ForeColor = Good, Font = new Font("Segoe UI Semibold", 10f), AutoSize = false };
@@ -370,6 +370,10 @@ namespace PlayroomNative
             logsButton = FlatButton(L.S("home.logs"), FieldBack);
             logsButton.Click += delegate { OpenFolder(Game.LogDir); };
             home.Controls.Add(logsButton);
+            prepareButton = FlatButton(L.S("home.prepare"), FieldBack);
+            prepareButton.Click += delegate { Play(true); };
+            tips.SetToolTip(prepareButton, L.S("home.prepareTip"));
+            home.Controls.Add(prepareButton);
 
             gpuInfo = new Label { BackColor = Color.Transparent, ForeColor = Color.FromArgb(215, 228, 250), AutoSize = false };
             var cards = GraphicsCards.Names().Where(n => settings["gpu"].Trim().Length == 0 || n.IndexOf(settings["gpu"].Trim(), StringComparison.OrdinalIgnoreCase) >= 0).ToList();
@@ -747,15 +751,15 @@ namespace PlayroomNative
             add(L.S("about.credits"), new Font("Segoe UI Semibold", 11f), Color.White);
             add(L.S("about.creditList"), Font, Muted);
             add(L.S("about.links"), new Font("Segoe UI Semibold", 11f), Color.White);
-            var link = new LinkLabel { Text = "github.com/KakaoXI/PlayroomNative", AutoSize = true, LinkColor = Color.FromArgb(120, 190, 255), ActiveLinkColor = Color.White, BackColor = Color.Transparent };
+            var link = new LinkLabel { Text = "github.com/" + Project.Repository, AutoSize = true, LinkColor = Color.FromArgb(120, 190, 255), ActiveLinkColor = Color.White, BackColor = Color.Transparent };
             link.Location = new Point(28, y);
-            link.LinkClicked += delegate { OpenUrl("https://github.com/KakaoXI/PlayroomNative"); };
+            link.LinkClicked += delegate { OpenUrl(Project.Page); };
             page.Controls.Add(link);
             y += 30;
-            var store = new LinkLabel { Text = "recomplauncher.com/game/playroomnative", AutoSize = true, LinkColor = Color.FromArgb(120, 190, 255), ActiveLinkColor = Color.White, BackColor = Color.Transparent };
-            store.Location = new Point(28, y);
-            store.LinkClicked += delegate { OpenUrl("https://recomplauncher.com/game/playroomnative"); };
-            page.Controls.Add(store);
+            var original = new LinkLabel { Text = "github.com/KakaoXI/PlayroomNative", AutoSize = true, LinkColor = Color.FromArgb(120, 190, 255), ActiveLinkColor = Color.White, BackColor = Color.Transparent };
+            original.Location = new Point(28, y);
+            original.LinkClicked += delegate { OpenUrl("https://github.com/KakaoXI/PlayroomNative"); };
+            page.Controls.Add(original);
             y += 40;
             add(L.S("about.license"), new Font("Segoe UI", 8.5f), Muted);
             return page;
@@ -794,6 +798,7 @@ namespace PlayroomNative
             convert.SetBounds(zarButton.Right + 6, 32, 120, 30);
             savesButton.SetBounds(x, y + 340, 140, 34);
             logsButton.SetBounds(x + 150, y + 340, 140, 34);
+            prepareButton.SetBounds(x + 300, y + 340, 220, 34);
             gpuInfo.SetBounds(x, y + 388, w, 64);
             padsPanel.SetBounds(x, y + 462, Math.Min(w, 620), 112);
             padsText.SetBounds(14, 36, padsPanel.Width - 28, 72);
@@ -990,7 +995,7 @@ namespace PlayroomNative
                 {
                     var first = File.ReadLines(readme).FirstOrDefault() ?? "";
                     var parts = first.Split(' ');
-                    if (parts.Length > 1 && parts[0] == "PlayroomNative") return parts[1];
+                    if (parts.Length > 1 && parts[0] == Project.Name) return parts[1];
                 }
             }
             catch (Exception) { }
@@ -1073,7 +1078,7 @@ namespace PlayroomNative
                 status.ForeColor = problem != null ? Bad : Color.White;
                 convert.Text = L.S("home.convert");
             }
-            play.Enabled = Game.Converted && !running;
+            play.Enabled = prepareButton.Enabled = Game.Converted && !running;
             play.BackColor = play.Enabled ? Accent : Color.FromArgb(60, 70, 100);
         }
 
@@ -1154,7 +1159,8 @@ namespace PlayroomNative
             Invalidate(true);
         }
 
-        void Play()
+        // prepareOnly: the game's window shows the preparation of the shaders and closes when it is finished.
+        void Play(bool prepareOnly)
         {
             Collect();
             SaveSettings(false);
@@ -1185,20 +1191,21 @@ namespace PlayroomNative
                 {
                     DlssFix.Offer(this, DlssProfiles.ModelDirectory());
                 }
-                catch (InvalidOperationException) { }
+                catch (InvalidOperationException) { DlssFix.OfferMissing(this); return; }
             }
             var launchSettings = new Settings(settings);
             running = true;
-            var watcher = settings["trophyNotice"] != "0" ? new TrophyWatcher(settings) : null;
+            var watcher = settings["trophyNotice"] != "0" && !prepareOnly ? new TrophyWatcher(settings) : null;
             if (watcher != null) watcher.Start();
-            play.Enabled = convert.Enabled = false;
+            play.Enabled = prepareButton.Enabled = convert.Enabled = false;
             play.Text = L.S("home.starting");
             new Thread(() =>
             {
                 string message, report = null;
+                bool prepared = false;
                 try
                 {
-                    using (var process = Game.Start(launchSettings))
+                    using (var process = Game.Start(launchSettings, prepareOnly))
                     {
                         if (watcher != null) watcher.GameProcess = process;
                         if (IsDisposed) return;
@@ -1208,7 +1215,8 @@ namespace PlayroomNative
                             WindowState = FormWindowState.Minimized;
                         });
                         process.WaitForExit();
-                        if (launchSettings["record"] == "1")
+                        prepared = prepareOnly && Game.ShadersPrepared();
+                        if (launchSettings["record"] == "1" && !prepareOnly)
                         {
                             try { report = Recording.Summarize(Game.LastRecording, launchSettings); }
                             catch (Exception) { report = null; }
@@ -1228,6 +1236,7 @@ namespace PlayroomNative
                     RefreshStatus();
                     WindowState = FormWindowState.Normal;
                     if (message != null) MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    else if (prepareOnly) MessageBox.Show(this, L.S(prepared ? "home.prepared" : "home.prepareStopped"), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     if (report != null)
                     {
                         // Show the report in its folder, selected, so it can be attached to a bug report.

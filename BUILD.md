@@ -1,18 +1,18 @@
 # Building and running
 
-> **Just want to play?** Use the release package instead: download `PlayroomNative-<version>-Windows-x64.zip` from
-> the [latest release](https://github.com/KakaoXI/PlayroomNative/releases/latest), unzip it, start
-> `PlayroomNative.exe`, choose your dump, press Convert, then Play. Nothing has to be built or installed.
+> **Just want to play?** Use the release package instead: download `AstroTurbo-<version>-Windows-x64.zip` from
+> the [latest release](https://github.com/0xB3lieve/AstroTurbo/releases/latest), unzip it, start
+> `AstroTurbo.exe`, choose your dump, press Convert, then Play. Nothing has to be built or installed.
 > This page is for building everything from source and for maintainers.
 
-Tested on Windows 11 x64 (i7-13700K, RTX 5080). All paths are relative to the repository folder.
+Tested on Windows 11 x64 (Ryzen 7 9800X3D, RTX 5090). All paths are relative to the repository folder.
 
 Two ways to convert a dump exist and give the same `AstroPlayroom.exe` byte for byte:
 
 | | From source (this page) | Release package |
 |---|---|---|
-| Runtime | AnyKyty built on your PC (`Tools/build_anykyty.ps1`) | AnyKyty prebuilt by GitHub Actions, in `runtime\` |
-| Conversion | Python tools (`Tools/build_anykyty_game.ps1`) | `PlayroomNative.exe --prepare` (C# port, no Python) |
+| Runtime | AnyKyty built on your PC (`Tools/build_anykyty.ps1`) | AnyKyty prebuilt, in `runtime\` |
+| Conversion | Python tools (`Tools/build_anykyty_game.ps1`) | `AstroTurbo.exe --prepare` (C# port, no Python) |
 | Needs | Git, Python, CMake, Ninja, about 15 GB | nothing beyond Windows and a Vulkan 1.3 GPU |
 
 ## Requirements
@@ -22,10 +22,9 @@ Two ways to convert a dump exist and give the same `AstroPlayroom.exe` byte for 
   `curl.exe` and `tar.exe` ship with Windows.
 - Toolchain (downloaded by `-DownloadToolchain` into `Tools\toolchains`, SHA-256 verified):
   [WinLibs](https://github.com/brechtsanders/winlibs_mingw/releases/tag/15.2.0posix-14.0.0-ucrt-r7) GCC 15.2.0 UCRT r7 and
-  [LLVM 21.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8), the versions AnyKyty's CI uses.
-  The tested build used LLVM 23.1.6 (`clang+llvm-23.1.6-x86_64-pc-windows-msvc`) placed in `Tools\toolchains\llvm\`;
-  any one LLVM folder there is used.
-- Disk: about 2 GB for the AnyKyty source, 3–5 GB for its build, 4–5 GB for LLVM, under 1 GB for the converted
+  [llvm-mingw 20251216](https://github.com/mstorsjo/llvm-mingw/releases/tag/20251216) (LLVM 21.1.8). GCC builds the
+  system libraries; clang builds the graphics core, `kyty_gpu.prx`, with ThinLTO and a profile recorded in the game.
+- Disk: about 2 GB for the AnyKyty source, 3–5 GB for its build, 2 GB for the compilers, under 1 GB for the converted
   game (the game data stays in your dump folder and is linked, not copied).
 - Your own decrypted dump of Astro's Playroom `PPSA01325` version `01.905.000`: a folder with `eboot.bin`,
   `sce_module\`, `sce_sys\` and the game data. A package you own can be extracted with
@@ -44,11 +43,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1     # or double-
 2. finds your dump: `-DumpDir <folder>`, or `dumpDir` from `astro.paths.local.json`, or a search for folders named
    `*PPSA01325*` two levels deep on your drives, or it asks. The folder must have `eboot.bin` and `sce_sys\param.json`
    with title ID `PPSA01325`; the choice is saved in `astro.paths.local.json`;
-3. builds AnyKyty (`Toolsuild_anykyty.ps1 -Setup -DownloadToolchain`; toolchains already in `Tools	oolchains` are
+3. builds AnyKyty (`Tools\build_anykyty.ps1 -Setup -DownloadToolchain`; toolchains already in `Tools\toolchains` are
    not downloaded again);
 4. downloads the Noto Sans fonts from [notofonts](https://github.com/notofonts/notofonts.github.io) at a pinned commit,
    checking each file's SHA-256;
-5. backs up `Outputnykyty\_sd_mem` to `Outputackups\` if it exists, converts the game and creates a desktop
+5. backs up `Output\anykyty\_sd_mem` to `Output\backups\` if it exists, converts the game and creates a desktop
    shortcut (`-NoShortcut` to skip it).
 
 Options: `-Yes` answers every question with yes, `-Jobs <n>` sets the build parallelism. Re-running it is safe.
@@ -69,7 +68,7 @@ powershell -File Tools\build_anykyty.ps1 -Setup -DownloadToolchain
 
 - `-Setup` clones AnyKyty (<https://github.com/simnJS/AnyPS5>, branch `AnyKyty`) at the pinned commit
   `334040173fef0325fb709057b67420898caf360d` into `References\simnJS_AnyKyty`, with its submodules.
-- Build applies the runtime patches under `Source\anykyty-patches` in filename order.
+- The build applies the runtime patches under `Source\anykyty-patches` in filename order.
 - The script also downloads the FFmpeg static libraries AnyKyty's build expects
   (`ffmpeg-mingw-x64.zip` from [KytyPS5/ext-ffmpeg-core](https://github.com/KytyPS5/ext-ffmpeg-core/releases/tag/9ac4cfd195f1),
   built by that repository's GitHub Actions) and checks its SHA-256 before use.
@@ -130,12 +129,12 @@ Tools\play_anykyty.bat
 - Options (environment variables, see AnyKyty's [user guide](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/ANYKYTY.md#settings)):
   `ANYPS5_VBLANK_HZ=30` for a steady 30 fps, `ANYPS5_LANGUAGE` for the console language, F10 for the overlay.
 
-## Launcher: PlayroomNative.exe
+## Launcher
 
-`PlayroomNative.exe` (built by `install.ps1`, or by `Toolsuild_launcher.ps1` with the C# compiler that ships with
+`AstroTurbo.exe` (built by `install.ps1`, or by `Tools\build_launcher.ps1` with the C# compiler that ships with
 Windows) is a small settings window: dump folder and Convert / Update, resolution, window mode, frame-rate limit,
 VSync, upscale type, DLSS mode, output filter (FSR 1, CMAA2, sharpening), HDR, mouse speed, touchpad swipe, vibration, game language, performance
-overlay, shader-compiling mode, GPU choice and frame-time recording, plus Play, Saves and Logs. The settings are kept
+overlay, shader-compiling mode, GPU choice and frame-time recording, plus Play, Saves, Logs and Prepare shaders. The settings are kept
 in `PlayroomNative.settings.json` beside it, a flat JSON file you can also edit by hand; each one becomes an
 AnyKyty environment variable (see AnyKyty's [settings](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/ANYKYTY.md#settings)),
 and values it does not recognise are ignored rather than passed on.
@@ -157,10 +156,10 @@ The DLSS modes use checked patches for both of the game's scene-size branches. T
 
 | Command | Effect |
 |---|---|
-| `PlayroomNative.exe` | the settings window |
-| `PlayroomNative.exe --play` | starts the game with the saved settings, waits for it and returns its exit code |
-| `PlayroomNative.exe --prepare --game <dump folder>` | converts the dump without a window (`install.ps1 -Yes`), printing `progress <0..1> <step>` lines |
-| `PlayroomNative.exe --print-env` | prints the environment `--play` would give the game |
+| `AstroTurbo.exe` | the settings window |
+| `AstroTurbo.exe --play` | starts the game with the saved settings, waits for it and returns its exit code |
+| `AstroTurbo.exe --prepare --game <dump folder>` | converts the dump without a window (`install.ps1 -Yes`), printing `progress <0..1> <step>` lines |
+| `AstroTurbo.exe --print-env` | prints the environment `--play` would give the game |
 
 ## Keyboard and mouse
 
@@ -202,15 +201,30 @@ Change `$AnyKytyCommit` in `Tools\build_anykyty.ps1`, fetch that commit in `Refe
 (`git fetch --depth 1 origin <commit>; git checkout FETCH_HEAD; git submodule update --init --recursive --depth 1`),
 then rebuild (step 2) and convert again (step 3). The dump and the saves are not affected.
 
+## The compiler profile
+
+`Source/pgo/kyty_gpu.profdata` tells clang which parts of the graphics core run often. It holds function names and
+counts, no game data and no folder names, and stays usable after small changes: clang ignores it for functions that
+changed. To record a new one, build once with `-DANYPS5_KYTY_DLL_PGO=GEN` instead of `USE`, play a few levels, and merge
+the `.profraw` files with `llvm-profdata merge -o Source/pgo/kyty_gpu.profdata <files>`.
+
+## The shader list
+
+`Source/package/pipelines/PPSA01325_01.905.000.kpm` lists how the game combines its 2,454 shaders. It holds no shader
+and no game code: the engine takes the shaders from the player's own dump and prepares them all before the first start.
+With `ANYPS5_PREPARE_ONLY=1` it closes once they are prepared.
+
 ## Release packages (maintainers)
 
-Every tag `v*` pushed to GitHub runs [`.github/workflows/release.yml`](.github/workflows/release.yml) on a
-`windows-latest` runner: it builds AnyKyty at the pinned commit (`Tools/build_anykyty.ps1 -Setup -DownloadToolchain`),
-makes `PlayroomNative-<tag>-Windows-x64.zip` (`Tools/package_release.ps1`) and attaches it to the tag's release. A new
-release is created as a **draft** with notes from this tag's CHANGELOG section (`Tools/release_notes.ps1`): download
-the zip from the draft, test it, then publish the release. RecompLauncher offers published, non-pre-release releases.
+The name, the address and the version are in `Source/launcher/Project.cs`, and nowhere else in the code.
 
-`Tools/package_release.ps1` refuses to make a package that contains game files, or folder names of the machine that
-builds it (`Tools/build_anykyty.ps1` compiles with `-ffile-prefix-map`, so the binaries name source files relative to
-the repository). To make a package locally: `powershell -File Tools/package_release.ps1 -Version v0.0.0-test`.
+```powershell
+powershell -File Tools\build_anykyty.ps1 -Setup -DownloadToolchain
+powershell -File Tools\package_release.ps1
+powershell -File Tools\release_notes.ps1 -Tag v0.9.0 -Out release-notes.md
+```
+
+`Tools/package_release.ps1` makes `Build/package/<name>-v<version>-Windows-x64.zip`. It refuses a package that contains
+game files, or folder names of the machine that builds it. The same can run on GitHub's servers: Actions, **Release
+package**, **Run workflow**; it only keeps the zip with the run and publishes nothing.
 `Tools/check_unwrap_port.ps1` checks that the launcher's C# conversion matches the Python tools byte for byte.

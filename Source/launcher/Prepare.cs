@@ -1,4 +1,4 @@
-// Conversion of the player's dump with the prebuilt runtime of a release package (runtime\ beside PlayroomNative.exe):
+// Conversion of the player's dump with the prebuilt runtime of a release package (runtime\ beside the launcher):
 // the same steps as Tools\build_anykyty_game.ps1, without Python or a compiler. The dump is only read.
 //
 // A dump can be:
@@ -144,6 +144,8 @@ namespace PlayroomNative
             int count = 0;
             var libs = new DirectoryInfo(Path.Combine(RuntimeDir, "libs"));
             if (libs.Exists) foreach (var file in libs.GetFiles()) { total += file.Length; ++count; }
+            var shaders = new DirectoryInfo(Path.Combine(RuntimeDir, "pipelines"));
+            if (shaders.Exists) foreach (var file in shaders.GetFiles()) { total += file.Length; ++count; }
             text.Append(' ').Append(count).Append('/').Append(total);
             return text.ToString();
         }
@@ -212,6 +214,15 @@ namespace PlayroomNative
                 foreach (var file in Directory.GetFiles(Path.Combine(RuntimeDir, "libs")))
                     if (CopyIfChanged(file, Path.Combine(output, "libs", Path.GetFileName(file)))) copied++;
                 log(copied + " library files updated");
+                // The list of every shader the game can use: the engine prepares them all before the first start, so that
+                // none has to be prepared during play. The list holds no game code; the shaders come from the player's dump.
+                var lists = Path.Combine(RuntimeDir, "pipelines");
+                if (Directory.Exists(lists))
+                {
+                    var assets = Path.Combine(output, "assets", "pipelines");
+                    Directory.CreateDirectory(assets);
+                    foreach (var file in Directory.GetFiles(lists, "*.kpm")) CopyIfChanged(file, Path.Combine(assets, Path.GetFileName(file)));
+                }
 
                 report(0.86, "Linking the game data from your dump");
                 var app0 = Path.Combine(output, "app0");
@@ -341,8 +352,8 @@ namespace PlayroomNative
             var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(target))).AvailableFreeSpace;
             if (free < size + 1024L * 1024 * 1024)
                 throw new RefusedException("The .zar archive is on another drive and cannot be linked, and a copy (" + (size >> 30) +
-                    " GB) does not fit. Put PlayroomNative on the same drive as the archive, or turn on Windows' developer mode.");
-            log("app0.zar: the archive is on another drive; copying it (" + (size >> 30) + " GB). Putting PlayroomNative on the same drive avoids the copy.");
+                    " GB) does not fit. Put this program on the same drive as the archive, or turn on Windows' developer mode.");
+            log("app0.zar: the archive is on another drive; copying it (" + (size >> 30) + " GB). Putting this program on the same drive avoids the copy.");
             File.Copy(zar, target, true);
         }
 

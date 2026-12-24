@@ -12,12 +12,25 @@ namespace PlayroomNative
     {
         const string ReleaseDllPage = "https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel";
 
+        // DLSS chosen and NVIDIA's file not there yet: says so and opens its page and the folder it belongs in.
+        public static void OfferMissing(IWin32Window owner)
+        {
+            if (MessageBox.Show(owner, L.S("dlss.missing"), Project.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+            Open(Path.Combine(NativePrepare.RuntimeDir, "dlss"));
+        }
+
         public static void Offer(IWin32Window owner, string folder)
         {
             if (!DlssProfiles.DevelopmentDll(folder)) return;
-            if (MessageBox.Show(owner, L.S("dlss.devdll"), "PlayroomNative", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            if (MessageBox.Show(owner, L.S("dlss.devdll"), Project.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            Open(folder);
+        }
+
+        static void Open(string folder)
+        {
             try
             {
+                Directory.CreateDirectory(folder);
                 Process.Start(new ProcessStartInfo(ReleaseDllPage) { UseShellExecute = true });
                 Process.Start(new ProcessStartInfo(Path.GetFullPath(folder)) { UseShellExecute = true });
             }

@@ -1,0 +1,281 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 0082838caf78ea3a1c5a4ff375b7abe35b13dc0e..fbb96fd7ee1a0e52b2ceb12a2da8d30adc558c74 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -1012,6 +1012,8 @@ private:
+ 		bool     scanning        = false;
+ 		uint32_t startup_total   = 0;
+ 		uint32_t startup_done    = 0;
++		uint32_t halves_later    = 0;    // half pipelines still to be queued, once every shader exists
++		double   startup_work    = -1.0; // share of the startup's work that is done, 0 to 1
+ 		bool     memory_paused   = false;
+ 		uint64_t modules_done    = 0;
+ 		uint64_t modules_total   = 0;
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
+index f357070463189a7df209abfc9a3e306641167ce6..aa48b07356b2f11110ed90dd0ab254303e83f10a 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
+@@ -238,6 +238,10 @@ struct PipelineCache::ManifestState {
+ 	};
+ 	std::deque<HalfJob>                half_jobs;
+ 	bool                               halves_queued   = false;
++	uint32_t                           halves_expected = 0;
++	uint32_t                           halves_done     = 0;
++	uint64_t                           half_words      = 0;
++	uint64_t                           half_words_done = 0;
+ 	uint32_t                           modules_running = 0;
+ 	std::vector<uint8_t>               module_running;
+ 	std::atomic<uint32_t>              halves {0};
+@@ -800,6 +804,10 @@ void PipelineCache::OpenManifest() {
+ 	state.startup_done = state.found;
+ 	state.scanning.store(!state.code.empty(), std::memory_order_relaxed);
+ 	state.startup_total += QueueManifestHalves();
++	if (m_libraries != nullptr && !state.halves_queued) {
++		state.halves_expected = static_cast<uint32_t>(std::ranges::count_if(
++		    state.warm_modules, [](const auto& module) { return SharesLayouts(module.stage); }));
++	}
+ 	state.startup = state.startup_total != state.startup_done && Config::StartupWaitSeconds() != 0;
+ 	const auto memory_sample = Common::ReadSystemMemory();
+ 	const auto [workers, large_workers] =
+@@ -2909,6 +2917,8 @@ uint32_t PipelineCache::QueueManifestHalves() {
+ 	std::ranges::stable_sort(jobs, std::ranges::greater {}, [](const auto& job) { return job.module->spirv_words; });
+ 	for (const bool native: {false, true}) m_libraries->PrepareNoPixelHalf(native);
+ 	const auto count = static_cast<uint32_t>(jobs.size());
++	state.halves_expected = count;
++	for (const auto& job: jobs) state.half_words += job.module->spirv_words;
+ 	ManifestLog("Pipeline manifest: {} pipeline halves to prepare, {:.2f} s after the start", count,
+ 	            Seconds(std::chrono::steady_clock::now() - state.start));
+ 	state.available.notify_all();
+@@ -3082,6 +3092,10 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
+ 			state.memory.Finished(std::this_thread::get_id());
+ 			if (state.startup) {
+ 				++state.startup_done;
++				if (half) {
++					++state.halves_done;
++					state.half_words_done += half->module->spirv_words;
++				}
+ 				if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
+ 			}
+ 			FinishStartupIfIdle();
+@@ -3528,6 +3542,19 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
+ 	backlog.running   = state.running;
+ 	backlog.startup_total = state.startup ? state.startup_total : 0;
+ 	backlog.startup_done  = state.startup_done;
++	backlog.halves_later  = state.startup && !state.halves_queued ? state.halves_expected : 0;
++	if (state.startup) {
++		// Measured: on average the driver takes 2.2 times as long for a half pipeline as the other jobs take, more for
++		// large shaders and less for small ones.
++		constexpr double HalfCost = 2.2;
++		const double     halves   = HalfCost * state.halves_expected;
++		const double     total    = state.startup_total + backlog.halves_later - state.halves_expected + halves;
++		const double     done     = state.startup_done - state.halves_done +
++		                    (state.half_words != 0 ? halves * static_cast<double>(state.half_words_done) /
++		                                                 static_cast<double>(state.half_words)
++		                                           : 0.0);
++		backlog.startup_work = total > 0.0 ? std::clamp(done / total, 0.0, 1.0) : 1.0;
++	}
+ 	backlog.memory_paused = state.startup && state.memory.since.has_value();
+ 	backlog.scanning  = state.scanning.load(std::memory_order_acquire);
+ 	for (const auto index: state.module_jobs) {
+@@ -3543,7 +3570,7 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
+ 	backlog.pipeline_seconds = state.pipeline_time.Get();
+ 	backlog.modules_found     = state.found;
+ 	backlog.modules_built     = state.built;
+-	backlog.pipelines_created = state.pipelines + state.compute;
++	backlog.pipelines_created = state.pipelines + state.compute + state.halves.load(std::memory_order_relaxed);
+ 	return backlog;
+ }
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelinePrecompile.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelinePrecompile.cpp
+index ffb92d52b4c3f93ed6748c881804f1187f4476e6..2c71c853844330a0088ce52f79d8276b78d8f822 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelinePrecompile.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelinePrecompile.cpp
+@@ -49,6 +49,10 @@ struct Estimate {
+ 	uint64_t modules_found     = 0;
+ 	uint64_t modules_built     = 0;
+ 	uint64_t pipelines_created = 0;
++	uint32_t startup_total     = 0;
++	uint32_t startup_done      = 0;
++	uint32_t halves_later      = 0;
++	double   startup_work      = -1.0;
+ };
+ 
+ }
+@@ -230,6 +234,10 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
+ 		e.modules_found     = backlog.modules_found;
+ 		e.modules_built     = backlog.modules_built;
+ 		e.pipelines_created = backlog.pipelines_created;
++		e.startup_total     = backlog.startup_total;
++		e.startup_done      = backlog.startup_done;
++		e.halves_later      = backlog.halves_later;
++		e.startup_work      = backlog.startup_work;
+ 		return e;
+ 	};
+ 
+@@ -255,6 +263,7 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
+ 	std::optional<Clock::time_point>       bar_work_since;
+ 	Clock::time_point                      bar_last_work;
+ 	uint64_t                               bar_base = 0;
++	bool                                   bar_startup = false;
+ 	const auto seconds = [](Clock::duration duration) { return std::chrono::duration<double>(duration).count(); };
+ 
+ 	std::mutex                  sleep_mutex;
+@@ -334,7 +343,30 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
+ 			stall_logged = now;
+ 			PrecompileLog("Pipeline stall: {} pipelines left at {:.0f} s", left, seconds(now - stall_since));
+ 		}
+-		if (m_manifest_warm) {
++		if (m_manifest_warm && (e.startup_total != 0 || bar_startup)) {
++			// Before the game runs: the bar counts every job the game waits for and stays until the last one is done.
++			bar_startup = e.startup_total != 0;
++			if (bar_startup && !bar_work_since) bar_work_since = now;
++			if (bar_startup && !bar_shown && now - *bar_work_since >= ManifestBarDelay) {
++				bar_shown = true;
++				PrecompileLog("Pipeline manifest bar: shown ({} of {} jobs before the game starts)", e.startup_done,
++				              e.startup_total + e.halves_later);
++			}
++			if (bar_startup && bar_shown) {
++				ShowManifestProgress({.done       = e.startup_done,
++				                      .total      = e.startup_total + e.halves_later,
++				                      .pipelines  = e.pending + e.running,
++				                      .shaders    = e.shaders,
++				                      .work       = e.startup_work,
++				                      .cached     = e.modules_found,
++				                      .translated = e.modules_built,
++				                      .compiled   = e.pipelines_created});
++			} else if (!bar_startup) {
++				bar_shown = false;
++				bar_work_since.reset();
++				HideManifestProgress();
++			}
++		} else if (m_manifest_warm) {
+ 			const uint64_t finished = e.finished + e.shaders_finished;
+ 			const uint32_t left     = e.pending + e.running + e.shaders;
+ 			if (left != 0) {
+diff --git a/core/kyty/graphics/presentation/precompileNotice.h b/core/kyty/graphics/presentation/precompileNotice.h
+index 978a1630efb6d1ef42811e307d4024bf81b72fb7..91d2412f851271b4bc32cd35003d9674f01f3024 100644
+--- a/core/kyty/graphics/presentation/precompileNotice.h
++++ b/core/kyty/graphics/presentation/precompileNotice.h
+@@ -32,6 +32,7 @@ struct ManifestProgress {
+ 	uint32_t total     = 0;
+ 	uint32_t pipelines = 0;
+ 	uint32_t shaders   = 0;
++	double   work      = -1.0; // share of the work that is done, where the jobs differ a lot; below 0: done / total
+ 	uint64_t cached     = 0;
+ 	uint64_t translated = 0;
+ 	uint64_t compiled   = 0;
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
+index 8ce1d095717a5593dc6160a6d00ed30710f60e4d..1beb4911cb1c9fa22c0beb6f29a853da88689b17 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
+@@ -159,6 +159,7 @@ struct Manifest {
+     std::deque<std::pair<Clock::time_point, std::uint32_t>> samples;
+     std::optional<double> remaining;
+     Clock::time_point estimated;
++    double firstWork = -1.0;
+ };
+ 
+ // Changed by PlayroomNative (2026-12-01): a trophy unlock shows "Trophy unlocked (<grade>)" and its name for six
+@@ -191,6 +192,15 @@ void PublishVisibility(const NoticeState& state) {
+ }
+ 
+ void Estimate(Manifest& manifest, Clock::time_point now) {
++    if (manifest.data.work >= 0.0) {
++        if (manifest.firstWork < 0.0) manifest.firstWork = manifest.data.work;
++        const auto elapsed = std::chrono::duration<double>(now - manifest.since).count();
++        const auto gained = manifest.data.work - manifest.firstWork;
++        if (now - manifest.estimated < EstimatePeriod || elapsed < 5.0 || gained <= 0.0) return;
++        manifest.estimated = now;
++        manifest.remaining = elapsed * (1.0 - manifest.data.work) / gained;
++        return;
++    }
+     manifest.samples.emplace_back(now, manifest.data.done);
+     while (manifest.samples.size() > 2 && now - manifest.samples.front().first > RateWindow) manifest.samples.pop_front();
+     if (now - manifest.estimated < EstimatePeriod) return;
+@@ -257,6 +267,7 @@ void Rect(AgcDriver::OverlayLayout& layout, std::int32_t left, std::int32_t top,
+ struct Snapshot {
+     std::uint32_t done = 0;
+     std::uint32_t total = 0;
++    double part = 0.0;
+     double elapsed = 0.0;
+     bool manifest = false;
+     std::uint64_t cached = 0;
+@@ -279,6 +290,8 @@ std::optional<Snapshot> Take() {
+         shot.manifest = true;
+         shot.done = manifest.data.done;
+         shot.total = std::max(manifest.data.total, manifest.data.done);
++        if (manifest.data.work >= 0.0) shot.part = manifest.data.work;
++        else if (shot.total != 0) shot.part = static_cast<double>(shot.done) / shot.total;
+         shot.elapsed = std::chrono::duration<double>(now - manifest.since).count();
+         shot.cached = manifest.data.cached;
+         shot.translated = manifest.data.translated;
+@@ -291,6 +304,7 @@ std::optional<Snapshot> Take() {
+         if (!shot.manifest) {
+             shot.done = notice.data.done;
+             shot.total = std::max(notice.data.total, notice.data.done);
++            if (shot.total != 0) shot.part = static_cast<double>(shot.done) / shot.total;
+             shot.elapsed = std::chrono::duration<double>(now - notice.since).count();
+         }
+         if (notice.waitingHash != 0 && now - notice.waitingAt < WaitingLinger) {
+@@ -322,19 +336,21 @@ std::int32_t Scale(std::int32_t height, std::int32_t perScale) {
+ void Bar(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::int32_t left, std::int32_t top, std::int32_t width, std::int32_t height) {
+     Rect(layout, left, top, width, height, AgcDriver::OverlayColor::Key);
+     if (shot.total == 0) return;
+-    const auto filled = static_cast<std::int32_t>(static_cast<std::int64_t>(width) * shot.done / shot.total);
++    const auto filled = static_cast<std::int32_t>(width * std::min(shot.part, 1.0));
+     Rect(layout, left, top, filled, height, AgcDriver::OverlayColor::Graph);
+ }
+ 
+ void LayOutScreen(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::int32_t width, std::int32_t height) {
+     std::vector<std::string> lines;
+-    const auto percent = shot.total != 0 ? static_cast<std::uint64_t>(shot.done) * 100 / shot.total : 0;
+-    lines.push_back(shot.total != 0 ? Counts(shot) + "  (" + std::to_string(percent) + " %)" : std::string());
++    const auto percent = static_cast<int>(100.0 * std::min(shot.part, 1.0));
++    lines.push_back(shot.total != 0 ? std::to_string(percent) + " %   " + Counts(shot) : std::string());
+     lines.push_back(shot.manifest ? "Shaders loaded from cache: " + std::to_string(shot.cached) : std::string());
+     lines.push_back(shot.manifest ? "Shaders translated: " + std::to_string(shot.translated) : std::string());
+     lines.push_back(shot.manifest ? "Pipelines compiled by the driver: " + std::to_string(shot.compiled) : std::string());
+-    lines.push_back("Elapsed: " + Duration(shot.elapsed) + (shot.manifest ? "   Remaining: " + Remaining(shot) : std::string()));
+-    lines.push_back(Waiting(shot));
++    lines.push_back("Elapsed: " + Duration(shot.elapsed));
++    lines.push_back(shot.manifest ? "Remaining: " + Remaining(shot) : std::string());
++    const auto waiting = Waiting(shot);
++    lines.push_back(waiting.empty() && shot.manifest ? "Only now and after a graphics driver update." : waiting);
+     const std::string title = "Compiling shaders";
+     const auto contentWidth = ScreenColumns * Advance - 1;
+     const auto panelWidth = contentWidth + 2 * Padding;
+diff --git a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index e1b4aba1aa4e632daad857632694901b99f34477..cd7cea49376c77638ed0812004dcaaa50071955a 100644
+--- a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -496,10 +496,29 @@ void VideoOutDriver::WarmStartupPipelines() {
+     }
+ }
+ 
++// ANYPS5_PREPARE_ONLY=1 (the launcher's "Prepare shaders"): once everything is prepared the program closes like a closed
++// window, which writes the caches, and the game never starts.
++[[noreturn]] static void ClosePrepared() {
++    std::fprintf(stderr, "[kyty-startup] prepare only: done, closing\n");
++    VideoOutDriver::Get();
++    for (;;) {
++        SDL_Event quit{};
++        quit.type = SDL_QUIT;
++        SDL_PushEvent(&quit);
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++    }
++}
++
+ extern "C" void VideoOutWarmPipelinesBeforeGuest_nid_no_patch() {
+-    if (!AgcDriverHasStartupPipelineData_nid_postfix()) return;
++    const char* only = std::getenv("ANYPS5_PREPARE_ONLY");
++    const bool prepareOnly = only != nullptr && std::strcmp(only, "1") == 0;
++    if (!AgcDriverHasStartupPipelineData_nid_postfix()) {
++        if (prepareOnly) ClosePrepared();
++        return;
++    }
+     std::fprintf(stderr, "[kyty-startup] preparing pipelines before guest entry\n");
+     VideoOutDriver::Get().WarmStartupPipelines();
++    if (prepareOnly) ClosePrepared();
+     const auto now = std::chrono::steady_clock::now().time_since_epoch();
+     std::fprintf(stderr, "[kyty-startup] preparation_released monotonic_ns=%lld\n",
+                  static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()));

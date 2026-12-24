@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PlayroomNative one-step installer: checks the tools, finds your decrypted dump of Astro's Playroom
+  One-step installer from source: checks the tools, finds your decrypted dump of Astro's Playroom
   (PPSA01325, 01.905.000), builds AnyKyty, converts the game into Output\anykyty\AstroPlayroom.exe and
   creates a desktop shortcut.
 
@@ -17,11 +17,11 @@
        The dump is only read, never changed.
     3. Free space check (about 15 GB for a first install).
     4. Tools\build_anykyty.ps1 -Setup -DownloadToolchain: AnyKyty source at the pinned commit, WinLibs GCC and
-       LLVM (skipped when already present), FFmpeg libraries, then the build.
+       llvm-mingw (skipped when already present), FFmpeg libraries, then the build.
     5. Noto Sans fonts (SIL Open Font License) for the console's system fonts, from notofonts at a pinned commit.
     6. Backup of the saves (Output\anykyty\_sd_mem) if they exist, then Tools\build_anykyty_game.ps1.
-    7. PlayroomNative.exe, the settings launcher (Tools\build_launcher.ps1, built with the C# compiler that ships with
-       Windows), and a desktop shortcut "Astro's Playroom (PlayroomNative)" to it (skip the shortcut with -NoShortcut).
+    7. The settings launcher (Tools\build_launcher.ps1, built with the C# compiler that ships with
+       Windows), and a desktop shortcut to it (skip the shortcut with -NoShortcut).
 
   Re-running it is safe: finished steps are skipped or rebuilt incrementally.
 #>
@@ -35,6 +35,7 @@ param(
 # Every step checks its own result instead.
 $ErrorActionPreference = 'Continue'
 $Root = $PSScriptRoot
+. (Join-Path $Root 'Tools\project.ps1')
 $TitleId = 'PPSA01325'
 $AppVer = '01.905.000'
 $LogDir = "$Root\Logs"
@@ -59,7 +60,7 @@ function Invoke-Script([string]$Script, [string[]]$ScriptArgs) {
     return $LASTEXITCODE
 }
 
-Write-Host 'PlayroomNative installer - Astro''s Playroom (PPSA01325) for Windows, built from your own dump' -ForegroundColor White
+Write-Host "$ProjectName installer - Astro's Playroom (PPSA01325) for Windows, built from your own dump" -ForegroundColor White
 if (-not [Environment]::Is64BitOperatingSystem) { Stop-Install 'a 64-bit Windows is required.' }
 if ($Root -match '\s') { Write-Warning 'The repository path contains spaces; if a build step fails, move it to a path without spaces.' }
 
@@ -182,25 +183,25 @@ Write-Ok 'Output\anykyty\AstroPlayroom.exe ready'
 # ---------------------------------------------------------------- 7. shortcut
 Write-Step '7/7  Launcher and desktop shortcut'
 $rc = Invoke-Script "$Root\Tools\build_launcher.ps1" @()
-if ($rc -ne 0 -or -not (Test-Path "$Root\PlayroomNative.exe")) { Write-Warning 'The settings launcher could not be built; Tools\play_anykyty.bat still starts the game.' }
-else { Write-Ok 'PlayroomNative.exe built (settings window and Play)' }
-$launchTarget = if (Test-Path "$Root\PlayroomNative.exe") { "$Root\PlayroomNative.exe" } else { "$Root\Tools\play_anykyty.bat" }
+if ($rc -ne 0 -or -not (Test-Path "$Root\$ProjectName.exe")) { Write-Warning 'The settings launcher could not be built; Tools\play_anykyty.bat still starts the game.' }
+else { Write-Ok "$ProjectName.exe built (settings window and Play)" }
+$launchTarget = if (Test-Path "$Root\$ProjectName.exe") { "$Root\$ProjectName.exe" } else { "$Root\Tools\play_anykyty.bat" }
 if ($NoShortcut) { Write-Note 'shortcut skipped (-NoShortcut)' }
 else {
-    $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "Astro's Playroom (PlayroomNative).lnk"
+    $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "Astro's Playroom ($ProjectName).lnk"
     $sh = New-Object -ComObject WScript.Shell
     $s = $sh.CreateShortcut($lnk)
     $s.TargetPath = $launchTarget
     $s.WorkingDirectory = $Root
     $s.IconLocation = "$Root\Output\anykyty\AstroPlayroom.exe,0"
-    $s.Description = 'Astro''s Playroom on Windows (PlayroomNative / AnyKyty)'
+    $s.Description = "Astro's Playroom on Windows ($ProjectName)"
     $s.Save()
     Write-Ok "Created: $lnk"
 }
 
 Write-Host ''
 Write-Host 'All done. Everything is ready.' -ForegroundColor Green
-Write-Host '  Play:   PlayroomNative.exe (settings and Play) or the desktop shortcut; Tools\play_anykyty.bat also works.'
+Write-Host "  Play:   $ProjectName.exe (settings and Play) or the desktop shortcut"
 Write-Host '          Log: Logs\anykyty_run.log'
 Write-Host '  Tips:   do not press buttons before the opening cinematic; quit from the game menu so the'
 Write-Host '          graphics pipeline cache is saved (shorter freezes next time).'

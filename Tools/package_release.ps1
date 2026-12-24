@@ -1,27 +1,30 @@
 <#
 .SYNOPSIS
-  Make the Windows release package PlayroomNative-<version>-Windows-x64.zip (for GitHub releases and RecompLauncher).
+  Make the Windows release package <name>-<version>-Windows-x64.zip (name and version: Source\launcher\Project.cs).
 
 .DESCRIPTION
   The package holds NO game files. It carries:
-    PlayroomNative.exe, recomplauncher.json, README, LICENSE, THIRD_PARTY_NOTICES.md, SOURCE.txt
+    the launcher, recomplauncher.json, README, LICENSE, THIRD_PARTY_NOTICES.md, SOURCE.txt
     runtime\relinker.exe and runtime\libs\   AnyKyty built from the pinned commit (GPL-2.0), with the MinGW runtime DLLs
     runtime\patches\, runtime\input\         the game patches and the keyboard/mouse profile
+    runtime\pipelines\                       the list of the game's shaders, prepared before the first start (no game code)
     runtime\fonts\                           Noto Sans substitutes for the console's system fonts (SIL OFL 1.1)
     licenses\                                license texts of AnyKyty, its third-party components, the MinGW runtime, Noto
-  The player's PlayroomNative.exe converts their own dump with it (PlayroomNative.exe --prepare --game <dump>).
+  The player's launcher converts their own dump with it (also without a window: --prepare --game <dump>).
   Needs a finished AnyKyty build (Tools\build_anykyty.ps1); the fonts are downloaded and checked by Tools\get_fonts.ps1.
 #>
-param([Parameter(Mandatory)][string]$Version)
+param([string]$Version)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'project.ps1')
+if (-not $Version) { $Version = "v$ProjectVersion" }
 $Src = "$Root\References\simnJS_AnyKyty"
 $B = "$Root\Build\anykyty"
-$name = "PlayroomNative-$Version-Windows-x64"
+$name = "$ProjectName-$Version-Windows-x64"
 $stage = "$Root\Build\package\$name"
 $zip = "$Root\Build\package\$name.zip"
 
-foreach ($need in "$B\core\relinker\relinker.exe", "$B\core\libs\libs\libkernel.prx") {
+foreach ($need in "$B\core\relinker\relinker.exe", "$B\core\libs\libs\libkernel.prx", "$B\core\libs\libs\kyty_gpu.prx") {
     if (-not (Test-Path $need)) { throw "missing: $need (build AnyKyty first: Tools\build_anykyty.ps1)" }
 }
 python -I "$Root\Tools\check_patches.py" | Out-Host
@@ -35,20 +38,28 @@ Sync-AnyKytyPatches -Source $Src -Patches $patches -Verify
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\Tools\build_launcher.ps1" | Out-Host
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Force "$stage\runtime\libs", "$stage\runtime\patches", "$stage\runtime\input", "$stage\runtime\fonts", "$stage\licenses\third-party" | Out-Null
+New-Item -ItemType Directory -Force "$stage\runtime\libs", "$stage\runtime\patches", "$stage\runtime\input", "$stage\runtime\pipelines", "$stage\runtime\fonts", "$stage\licenses\third-party" | Out-Null
 
-Copy-Item "$Root\PlayroomNative.exe", "$Root\Source\package\recomplauncher.json", "$Root\LICENSE", "$Root\THIRD_PARTY_NOTICES.md" $stage
+Copy-Item "$Root\$ProjectName.exe", "$Root\Source\package\recomplauncher.json", "$Root\LICENSE", "$Root\THIRD_PARTY_NOTICES.md" $stage
 Copy-Item "$B\core\relinker\relinker.exe" "$stage\runtime\"
 if (-not (Test-Path "$B\zarextract.exe")) { throw "missing: $B\zarextract.exe (run Tools\build_anykyty.ps1)" }
 Copy-Item "$B\zarextract.exe" "$stage\runtime\"   # reads dumps packed as .zar (ZArchive MIT-0, zstd BSD)
 Get-ChildItem "$B\core\libs\libs" -File | Where-Object { $_.Extension -in '.prx', '.dll' } | Copy-Item -Destination "$stage\runtime\libs\"
+# The graphics core without its debug information (about 200 MB, and full of the builder's folder names). The code is the
+# same: Build\anykyty\core\kyty\kyty_gpu.prx keeps the information for reading crash addresses.
+$strip = Get-ChildItem "$Root\Tools\toolchains\llvm-mingw\*\bin\llvm-strip.exe" | Select-Object -First 1
+if (-not $strip) { throw 'missing: llvm-strip.exe (Tools\build_anykyty.ps1 -DownloadToolchain)' }
+& $strip.FullName --strip-debug "$stage\runtime\libs\kyty_gpu.prx"
+if ($LASTEXITCODE -ne 0) { throw 'llvm-strip failed' }
 foreach ($d in 'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll') { Copy-Item "$Root\Tools\toolchains\winlibs\mingw64\bin\$d" "$stage\runtime\libs\" }
 Copy-Item "$Root\Source\patches\PPSA01325.toml" "$stage\runtime\patches\"
 Copy-Item "$Root\Source\patches\PPSA01325-dlss-*.toml" "$stage\runtime\patches\"
 Copy-Item "$Root\Source\patches\PPSA01325-aspect-*.toml" "$stage\runtime\patches\"
 Copy-Item "$Root\Source\input\anyps5-input.PPSA01325.ini" "$stage\runtime\input\"
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\Tools\get_fonts.ps1" -Destination "$stage\runtime\fonts" | Out-Host
+Copy-Item "$Root\Source\package\pipelines\*.kpm" "$stage\runtime\pipelines\"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\Tools\get_fonts.ps1" -Destination "$Root\Build\fonts" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'font download failed' }
+Copy-Item "$Root\Build\fonts\*.tt?" "$stage\runtime\fonts\"
 
 # Licenses: AnyKyty itself, every third-party component in its tree, the MinGW runtime and the fonts.
 Copy-Item "$Src\LICENSE" "$stage\licenses\AnyKyty-LICENSE.txt"
@@ -67,33 +78,42 @@ Get-ChildItem "$Src\3rdparty" -Directory | ForEach-Object {
 }
 
 @"
-PlayroomNative $Version - Astro's Playroom (PPSA01325, 01.905.000) on Windows, from your own dump
+$ProjectName $Version - Astro's Playroom (PPSA01325, 01.905.000) on Windows, from your own dump
 
 No game files are in this package. You need your own legally obtained, decrypted dump of the game.
 
 How to play
   1. Unzip this folder anywhere (a path without special characters is best).
-  2. Start PlayroomNative.exe, choose the folder of your dump (with eboot.bin and sce_sys), press Convert.
+  2. Start $ProjectName.exe, choose the folder of your dump (with eboot.bin and sce_sys), press Convert.
      The conversion takes under a minute and only reads your dump; the game data is linked, not copied.
-  3. Press Play. Settings are in the same window. Saves: Output\anykyty\_sd_mem. Logs: Logs\.
-  With RecompLauncher, all of this happens from the launcher's own game page.
+  3. Press Play. The first start prepares every shader on its own (under two minutes on the test PC, longer on
+     slower ones); later starts take seconds. After a graphics driver update the next start does it once more.
+     The Prepare shaders button does the same without starting the game.
+
+60 or 120 FPS, resolution and DLSS are on the Graphics page. DLSS (NVIDIA RTX) needs one file from NVIDIA; the
+launcher opens the page to get it and the folder to put it in.
+Saves: Output\anykyty\_sd_mem. Logs: Logs\.
 
 Controls: DualSense / controllers work directly. Keyboard and mouse: WASD to move, Space to jump,
 left mouse to punch; press the middle mouse button (or F7) to use the mouse as the camera.
 
-Project, source and help: https://github.com/KakaoXI/PlayroomNative
+Project, source and help: $ProjectPage
+Based on PlayroomNative by KakaoXI and contributors: https://github.com/KakaoXI/PlayroomNative
 "@ | Set-Content "$stage\README.txt" -Encoding UTF8
 
 @"
 Source code for the programs in this package (GNU GPL version 2)
 
-PlayroomNative (PlayroomNative.exe, patches, input profile): https://github.com/KakaoXI/PlayroomNative
+$ProjectName ($ProjectName.exe, patches, input profile, shader list): $ProjectPage
   commit $own
 
 AnyKyty (runtime\relinker.exe, runtime\libs\*): https://github.com/simnJS/AnyPS5 (branch AnyKyty)
-  commit $commit with its submodules, $(if ($patches.Count) { "plus the PlayroomNative patches in licenses\anykyty-patches ($($patches.Name -join ', '))" } else { 'unmodified' });
-  build script: Tools/build_anykyty.ps1 in PlayroomNative.
+  commit $commit with its submodules, $(if ($patches.Count) { "plus the patches in licenses\anykyty-patches ($($patches.Name -join ', '))" } else { 'unmodified' });
+  build script: Tools/build_anykyty.ps1 in $ProjectName.
   FFmpeg static libraries used by that build: https://github.com/KytyPS5/ext-ffmpeg-core/releases/tag/9ac4cfd195f1
+
+LLVM's C++ library, linked into runtime\libs\kyty_gpu.prx: llvm-mingw 20251216 (LLVM 21.1.8),
+  https://github.com/mstorsjo/llvm-mingw/releases/tag/20251216
 
 MinGW-w64 runtime DLLs (libgcc_s_seh-1.dll, libstdc++-6.dll, libwinpthread-1.dll): WinLibs GCC 15.2.0 UCRT r7,
   https://github.com/brechtsanders/winlibs_mingw/releases/tag/15.2.0posix-14.0.0-ucrt-r7
@@ -103,9 +123,10 @@ Noto Sans CJK fonts: https://github.com/notofonts/noto-cjk (commit f8d157532fbfa
 
 License texts: the licenses folder.
 "@ | Set-Content "$stage\SOURCE.txt" -Encoding UTF8
+Copy-Item "$Root\docs\TESTING.md" "$stage\TESTING.txt"
 
 # Nothing from a game may be in the package.
-$bad = Get-ChildItem $stage -Recurse -File | Where-Object { $_.Name -match '(?i)eboot|\.elf$|\.self$|\.sprx$|guest\.prx$|param\.json|\.pkg$' -or $_.FullName -match '(?i)\\app0\\|_sd_mem|_PipelineCache' }
+$bad = Get-ChildItem $stage -Recurse -File | Where-Object { $_.Name -match '(?i)eboot|\.elf$|\.shaders$|\.code$|\.self$|\.sprx$|guest\.prx$|param\.json|\.pkg$' -or $_.FullName -match '(?i)\\app0\\|_sd_mem|_PipelineCache' }
 if ($bad) { $bad | ForEach-Object FullName; throw 'game files found in the package' }
 
 # No folder names of the machine that built it: the build folder, the user profile and the user name, as ASCII and
@@ -122,7 +143,7 @@ if ($leaks) { $leaks | Select-Object -First 20; throw "$($leaks.Count) file(s) c
 
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Push-Location "$Root\Build\package"
-& tar.exe -a -c -f $zip $name
+& "$env:SystemRoot\System32\tar.exe" -a -c -f $zip $name
 Pop-Location
 if ($LASTEXITCODE -ne 0) { throw 'zip failed' }
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)

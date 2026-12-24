@@ -1,2 +1,5 @@
 # Patches for AnyKyty must keep the LF line endings of its sources, also on Windows checkouts (autocrlf).
 *.patch -text
+# The shader list and the compiler profile are used byte for byte.
+*.kpm -text
+*.profdata binary

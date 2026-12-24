@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.9.0 — 2026-12-24
+
+First version of AstroTurbo, based on PlayroomNative v0.3.15-preview.
+
+- **Much faster.** The graphics core, the system libraries and a few heavy pieces of the game's own code were reworked
+  (patches `0022`–`0026`). Before and after: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **All shaders are prepared before the first start**, from your own dump, so none has to be prepared while you play.
+  A new graphics driver needs them once more: the next start does that on its own. The new **Prepare shaders** button
+  does it without starting the game.
+- **120 FPS** in Graphics → Frame rate limit. "No limit (about 60)" was really 60 and is now called that.
+- **DLSS uses preset K.** When NVIDIA's file is missing, Play opens the page to get it and the folder it belongs in.
+- **Fixed:** a crash with DLSS Balanced in Weather and Ball Rolling.
+- **Fixed:** closing the game could end with "engine error (code 321)", most often in the Beach speedrun.
+- The release workflow only builds the package; it publishes nothing by itself.
+
+The entries below are PlayroomNative's.
+
 ## v0.3.15-preview — 2026-12-16
 
 - **16:10 works again.** In v0.3.14-preview every 16:10 game failed to convert: "The relinker stopped with code 2", "patch eboot.elf va=0x1f36b80 overlaps patch eboot.elf va=0x1f36b60" in the log (issue #28). The new `gatcha_count_cave` had been placed at `0x1f36b60`–`0x1f36b84`, over the first bytes of `camera_fov_cave` (`0x1f36b80`) in `PPSA01325-aspect-16x10.toml`. It now sits at `0x1f36bc0`. All 40 combinations the launcher can make (scene size, aspect ratio, game timing) were relinked.

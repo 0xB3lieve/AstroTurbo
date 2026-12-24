@@ -1,0 +1,61 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index 4221eb1b9d7d615201361b04774ba148050c61f3..ad919c33ebcf872b1040d83904a1d7c9fb6284aa 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -1,4 +1,4 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch and 0026-clean-exit.patch.
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ 
+ #include "common/assert.h"
+@@ -19,6 +19,7 @@
+ 
+ #include <atomic>
+ #include <span>
++#include <thread>
+ #include <bit>
+ #include <algorithm>
+ #include <array>
+@@ -92,6 +93,7 @@ void RenderContext::ShutdownGpu() {
+ 		return;
+ 	}
+ 	m_gpu->Shutdown();
++	m_gpu_stopped.store(true, std::memory_order_release);
+ 	if (m_command_scheduler.Active()) {
+ 		m_command_scheduler.Finish();
+ 	}
+@@ -102,6 +104,16 @@ void RenderContext::ShutdownGpu() {
+ }
+ 
+ GuestGpu& RenderContext::GetGpu() const {
++	if (m_gpu == nullptr && m_gpu_stopped.load(std::memory_order_acquire)) [[unlikely]] {
++		// The game is being closed and one of its threads still touched memory the GPU had written. It used to end the
++		// process with a fatal error (code 321). It waits for the end of the process instead, which takes about a
++		// second; should the shutdown itself depend on this thread, the process ends here without an error.
++		std::fputs("[kyty] a thread needed the GPU after its shutdown and waits for the end of the process\n", stderr);
++		std::fflush(stderr);
++		std::this_thread::sleep_for(std::chrono::seconds(5));
++		std::fflush(nullptr);
++		Common::TerminateNow(0);
++	}
+ 	EXIT_IF(m_gpu == nullptr);
+ 	return *m_gpu;
+ }
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderContext.h b/core/kyty/graphics/host_gpu/renderer/renderContext.h
+index 472ce25593966a5c9b0f79854a220eff6bb803d9..d004eee244a6328022651900ccb5e220922b5b68 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderContext.h
++++ b/core/kyty/graphics/host_gpu/renderer/renderContext.h
+@@ -1,4 +1,4 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch and 0026-clean-exit.patch.
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
+ 
+@@ -210,6 +210,7 @@ private:
+ 	std::map<uint64_t, TracedProgram> m_traced_programs;
+ 	uint64_t m_bda_submit            = UINT64_MAX;
+ 	std::unique_ptr<GuestGpu> m_gpu;
++	std::atomic<bool>         m_gpu_stopped {false};
+ 	VideoOut::VideoOutDriver* m_video_out = nullptr;
+ 	bool                      m_fault_process_pending = false;
+ 	bool                      m_hack_marks_pending    = false;

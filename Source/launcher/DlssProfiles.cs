@@ -267,7 +267,7 @@ namespace PlayroomNative
             if (!File.Exists(relinker) || !File.Exists(eboot))
                 throw new InvalidOperationException("Choose your dump and press Convert / Update to prepare the files needed for DLSS or another aspect ratio.");
             if (!File.Exists(basePatch) || extraPatches.Any(patch => !File.Exists(patch)))
-                throw new InvalidOperationException("The game patches for DLSS or the aspect ratio are missing. Use a complete PlayroomNative package.");
+                throw new InvalidOperationException("The game patches for DLSS or the aspect ratio are missing. Use a complete package.");
 
             var work = Path.Combine(Game.Root, "Build", "dlss");
             Directory.CreateDirectory(work);

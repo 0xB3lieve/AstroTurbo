@@ -1,7 +1,7 @@
 # Game patches — Astro's Playroom (PPSA01325) 01.905.000
 
 `Source/patches/PPSA01325.toml` is applied by the AnyKyty relinker (`relinker --patches`) when the game is converted:
-by `Tools/build_anykyty_game.ps1` from source, or by `PlayroomNative.exe` (Convert / `--prepare`) from the release
+by `Tools/build_anykyty_game.ps1` from source, or by `AstroTurbo.exe` (Convert / `--prepare`) from the release
 package, which carries the same file in `runtime\patches\`. Each entry names an address (guest VA in `eboot.elf`), the
 expected original bytes and the new bytes. The relinker checks the original bytes first; a mismatch stops the
 conversion, so the patches only apply to version `01.905.000`. They contain no game code beyond the bytes they
@@ -84,3 +84,40 @@ by tracing the camera class (`0x16196c0` constructor, `0x1619850` clone construc
 Not covered: shadow and culling bounds were not traced (they follow the projection; check pop-in at the screen edges),
 full-screen 2D screens such as the title screen stay a centered 16:9 picture, and the orthographic UI cameras are
 unchanged. 16:10 was checked to start and run; its picture is untested.
+
+## Engine patches (AnyKyty)
+
+| | |
+|---|---|
+| Repository | <https://github.com/simnJS/AnyPS5> |
+| Branch | `AnyKyty` |
+| Commit used | [`334040173f`](https://github.com/simnJS/AnyPS5/commit/334040173fef0325fb709057b67420898caf360d) |
+| License | GPL-2.0 |
+| What it combines | the [AnyPS5](https://github.com/boykopovar/AnyPS5) relinker and system libraries, and the Kyty graphics core ([KytyPS5](https://github.com/KytyPS5/KytyPS5)) in pipelined threads |
+
+The AnyKyty source is used with the project patches in `Source/anykyty-patches/`, which
+`Tools/build_anykyty.ps1` applies in order and the release package carries in `licenses/anykyty-patches/`:
+
+| Patch | Change |
+|---|---|
+| `0001-compile-notice-switch.patch` | `ANYPS5_COMPILE_NOTICE=0` hides the small in-game "Compiling shaders" box (launcher: **Show the "Compiling shaders" notice in game**). The full-screen progress at startup stays. |
+| `0002-stick-gyro.patch` | `ANYPS5_STICK_GYRO=1`: on a controller without motion sensors, Back held with the right stick moved turns the motion sensor (`ANYPS5_STICK_GYRO_SPEED` rad/s at full tilt, default 3) instead of the camera. Back alone still presses the touchpad. |
+| `0003-mouse-gyro-scale-touch-key.patch` | `ANYPS5_MOUSE_GYRO_SCALE` scales the mouse tilt (launcher: **Strength**, default 0.5). `ANYPS5_MOUSE_TOUCH_KEY` (a key such as `Left Alt`, or `Mouse X1` / `Mouse X2`) held with the mouse captured puts a finger on the touchpad and moves it with the mouse instead of the camera (`ANYPS5_MOUSE_TOUCH_SPEED` touchpad units per count, default 2). |
+| `0004-trigger-state-without-dualsense.patch` | Without a DualSense trigger report (DualShock 4, Xbox and other pads, keyboard), the adaptive-trigger state the game asks for (`scePadGetTriggerEffectState`) is worked out from the trigger's travel and the effect the game set, instead of always "off". Fixes the minigun on R2 that aimed but never fired. |
+| `0005-playroom-dlss.patch` | DLSS Super Resolution and a native-resolution HUD, including the Options map (by miomjon). |
+| `0006-playroom-frame-generation.patch` | Optional Streamline Frame Generation with hardware-checked multipliers (by miomjon; not offered yet, see above). |
+| `0007-windows-resource-compiler.patch` | MinGW resource compilation works in Windows paths with spaces (by miomjon). |
+| `0008-cuda-before-guest-arena.patch` | With DLSS or Frame Generation chosen, CUDA (which NVIDIA's DLSS runs on) starts before AnyKyty reserves the guest address space, while the range below 512 GB, where the game maps memory at fixed addresses, is held. Without it `cuInit` fails with out of memory and DLSS never starts. |
+| `0009-held-tilt-trigger-rumble.patch` | Tilt that holds: on pads without a motion sensor, Back + right stick sets the angle (up to `ANYPS5_TILT_MAX_DEGREES`, default 45) and the accelerometer leans with it, so the game sees the controller tilted (zip lines); the mouse holds its tilt the same way. Off a DualSense, audio haptics reach the motors at `ANYPS5_HAPTICS_RUMBLE` percent (default 30), and only vibration effects rumble Xbox triggers, not resistance. |
+| `0010-dualsense-speaker-hotplug.patch` | DualSense speaker audio over USB and Bluetooth, Windows controller reconnection, and automatic player-1 assignment (by miomjon, pull request #4). |
+| `0011-trigger-strength.patch` | `ANYPS5_TRIGGER_STRENGTH` (0-100 percent) scales the adaptive trigger effects the game sets, like the PS5's Trigger Effect Intensity; 0 sends them as off and the trigger state then comes from the trigger travel. `ANYPS5_TRIGGER_LOG=1` logs each effect and trigger state. |
+| `0012-stick-touchpad-swipe.patch` | `ANYPS5_STICK_TOUCH=1`: on a controller without a touchpad, Back held with the left stick moves a finger from the middle of the touchpad towards its edge (a swipe); the left stick does not move Astro meanwhile. |
+| `0016-playroom-aspect-hud.patch` | `PLAYROOM_HUD_ASPECT=<camera aspect>` (set by the launcher's **Aspect ratio**): the final picture is composed with the HUD image blitted into its central 16:9 part, the rest filled from the HUD's own edge column or row, so the window's stretch turns it back into an undistorted centered 16:9 HUD; works on the stock path and on DLSS's replayed HUD. |
+| `0022-faster-graphics-core.patch` | The graphics core: fewer checks and copies per draw, draws prepared ahead, instant thread wake-ups, own processor cores for the two busiest threads, faster shaders, all shaders prepared before the start. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md). |
+| `0023-faster-system-libraries.patch` | The PS5 system libraries: cheaper waiting, locks, memory, file and audio calls; faster texture copies. |
+| `0024-playroom-game-code.patch` | Replacements for a few heavy pieces of the game's own code (physics pair search, collision loop, draw lists, per-frame memory). Each one looks for its place in the program, checks it, and stays off if it does not match. |
+| `0025-prepare-shaders-first.patch` | The progress shown before the first start counts every shader job and stays until the last one is done. `ANYPS5_PREPARE_ONLY=1` (the launcher's **Prepare shaders**) prepares them and closes without starting the game. |
+| `0026-clean-exit.patch` | When the game is closed, a game thread that still needs the stopped graphics core waits for the end of the process instead of ending it with a fatal error (code 321). |
+
+The build also maps source paths to relative ones (`-ffile-prefix-map`) so the binaries carry no build-machine folder
+names.

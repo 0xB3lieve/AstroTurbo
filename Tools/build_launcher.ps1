@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build PlayroomNative.exe (the settings launcher, Source\launcher\PlayroomNative.cs) into the repository folder.
+  Build the launcher (the settings launcher, Source\launcher\PlayroomNative.cs) into the repository folder.
 
 .DESCRIPTION
   Uses the C# compiler that ships with Windows (.NET Framework 4.x, csc.exe): nothing has to be installed, and the
@@ -8,10 +8,11 @@
 #>
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'project.ps1')
 $Fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $Csc = Join-Path $Fw 'csc.exe'
 if (-not (Test-Path $Csc)) { throw ".NET Framework 4 compiler not found: $Csc" }
-$out = Join-Path $Root 'PlayroomNative.exe'
+$out = Join-Path $Root "$ProjectName.exe"
 $refs = 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.Management.dll' | ForEach-Object { "/reference:$(Join-Path $Fw $_)" }
 & $Csc /nologo /target:winexe /optimize+ /platform:anycpu /utf8output /codepage:65001 "/out:$out" "/win32icon:$(Join-Path $Root 'Source\launcher\PlayroomNative.ico')" "/win32manifest:$(Join-Path $Root 'Source\launcher\PlayroomNative.manifest')" @refs (Get-ChildItem (Join-Path $Root 'Source\launcher\*.cs') | ForEach-Object FullName)
 if ($LASTEXITCODE -ne 0) { throw "csc failed (exit $LASTEXITCODE)" }

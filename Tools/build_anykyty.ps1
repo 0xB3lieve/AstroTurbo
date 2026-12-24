@@ -5,8 +5,11 @@
 
 .DESCRIPTION
   -Setup              clone the pinned AnyKyty commit with its submodules into References\simnJS_AnyKyty
-  -DownloadToolchain  download WinLibs GCC 15.2.0 UCRT r7 and LLVM 21.1.8 (the versions AnyKyty's CI uses)
-                      into Tools\toolchains, verifying the SHA-256 digests below
+  -DownloadToolchain  download WinLibs GCC 15.2.0 UCRT r7 and llvm-mingw 20251216 (LLVM 21.1.8) into Tools\toolchains,
+                      verifying the SHA-256 digests below
+  The graphics core is built as its own library, kyty_gpu.prx, by llvm-mingw's clang with ThinLTO and a profile
+  recorded in the game (Source\pgo\kyty_gpu.profdata; BUILD.md says how to record a new one); the system libraries
+  by GCC. Both are for processors with AVX2 (x86-64-v3), which the game itself needs.
   -StreamlineSdk     path to the NVIDIA Streamline 2.14.1 SDK headers for Frame Generation
   The FFmpeg static libraries that AnyKyty's build expects (KytyPS5/ext-ffmpeg-core release 9ac4cfd195f1,
   built by its GitHub Actions) are downloaded once and verified before configuring.
@@ -21,8 +24,8 @@ $AnyKytyUrl = 'https://github.com/simnJS/AnyPS5.git'
 $AnyKytyCommit = '334040173fef0325fb709057b67420898caf360d'   # branch AnyKyty, 2026-11-30
 $WinLibsUrl = 'https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-ucrt-r7/winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip'
 $WinLibsSha = 'cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815'
-$LlvmUrl = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz'
-$LlvmSha = '749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47'
+$LlvmUrl = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20251216/llvm-mingw-20251216-ucrt-x86_64.zip'
+$LlvmSha = '2d96a4b758f7f8deaec5065833fe025aa53cfc5f704d0524002510984da0ccf4'
 $FfmpegUrl = 'https://github.com/KytyPS5/ext-ffmpeg-core/releases/download/9ac4cfd195f1/ffmpeg-mingw-x64.zip'
 $FfmpegSha = 'e4be9938b321da5f53e248d8ae947c984390e09d0f59fb6855644a972126e26b'
 
@@ -80,23 +83,27 @@ if ($DownloadToolchain) {
         Get-Verified $WinLibsUrl "$dl\winlibs-15.2.0-r7.zip" $WinLibsSha
         Expand-Archive "$dl\winlibs-15.2.0-r7.zip" "$TC\winlibs" -Force
     }
-    if (-not (Get-ChildItem "$TC\llvm" -Directory -ErrorAction SilentlyContinue)) {
-        Get-Verified $LlvmUrl "$dl\clang+llvm-21.1.8.tar.xz" $LlvmSha
-        New-Item -ItemType Directory -Force "$TC\llvm" | Out-Null
-        & tar.exe -xf "$dl\clang+llvm-21.1.8.tar.xz" -C "$TC\llvm"
+    if (-not (Get-ChildItem "$TC\llvm-mingw" -Directory -ErrorAction SilentlyContinue)) {
+        Get-Verified $LlvmUrl "$dl\llvm-mingw-20251216.zip" $LlvmSha
+        Expand-Archive "$dl\llvm-mingw-20251216.zip" "$TC\llvm-mingw" -Force
     }
 }
 $WinLibs = "$TC\winlibs\mingw64\bin"
-$LlvmDir = Get-ChildItem "$TC\llvm" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+$LlvmDir = Get-ChildItem "$TC\llvm-mingw" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
 if (-not (Test-Path "$WinLibs\gcc.exe") -or -not $LlvmDir) { throw "toolchain missing in Tools\toolchains: run with -DownloadToolchain" }
 
 $CMakeBin = (& python -c "import cmake;print(cmake.CMAKE_BIN_DIR)")
 $NinjaBin = (& python -c "import ninja,os;print(os.path.join(os.path.dirname(ninja.__file__),'data','bin'))")
 if (-not $CMakeBin -or -not $NinjaBin) { throw 'CMake/Ninja missing: python -m pip install cmake ninja' }
 $Python = (& python -c "import sys;print(sys.executable)") -replace '\\', '/'
-$env:PATH = "$WinLibs;$($LlvmDir.FullName)\bin;$CMakeBin;$NinjaBin;$env:PATH"
+# llvm-mingw stays off the PATH: it also has programs named gcc and g++. The graphics core gets its clang by full path.
+$env:PATH = "$WinLibs;$CMakeBin;$NinjaBin;$env:PATH"
+$clang = ("$($LlvmDir.FullName)\bin\x86_64-w64-mingw32-clang" -replace '\\', '/')
 "gcc:   " + ((& gcc --version) | Select-Object -First 1)
-"clang: " + ((& clang --version) | Select-Object -First 1)
+"clang: " + ((& "$clang.exe" --version) | Select-Object -First 1)
+$profileData = ("$Root\Source\pgo\kyty_gpu.profdata" -replace '\\', '/')
+if (-not (Test-Path $profileData)) { throw "missing: $profileData" }
+$fastFlags = "-DANYPS5_MARCH=x86-64-v3 -DANYPS5_KYTY_DLL=ON -DANYPS5_KYTY_DLL_THIN_LTO=ON `"-DANYPS5_KYTY_DLL_C_COMPILER=$clang.exe`" `"-DANYPS5_KYTY_DLL_CXX_COMPILER=$clang++.exe`" -DANYPS5_KYTY_DLL_PGO=USE `"-DANYPS5_KYTY_DLL_PGO_PROFILE=$profileData`""
 
 if ($Clean -and (Test-Path $B)) { Remove-Item -Recurse -Force $B }
 Get-Verified $FfmpegUrl "$B\externals\9ac4cfd195f1-ffmpeg-mingw-x64.zip" $FfmpegSha
@@ -128,7 +135,7 @@ if ($kytyStale) {
     if (Test-Path "$B\kyty_gpu-prefix") { Remove-Item -Recurse -Force "$B\kyty_gpu-prefix" }
     'Kyty core build removed: it is configured again with the file-prefix map'
 }
-& cmd.exe /d /c "cmake -C `"$prefixCache`" -S `"$Src`" -B `"$B`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DANYPS5_KYTY_JOBS=$Jobs -DPython3_EXECUTABLE=`"$Python`" $streamlineFlags > `"$log`" 2>&1"
+& cmd.exe /d /c "cmake -C `"$prefixCache`" -S `"$Src`" -B `"$B`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DANYPS5_KYTY_JOBS=$Jobs -DPython3_EXECUTABLE=`"$Python`" $fastFlags $streamlineFlags > `"$log`" 2>&1"
 "configure exit=$LASTEXITCODE"
 if ($LASTEXITCODE -ne 0) { Get-Content $log | Select-String -Pattern 'error|Error' | Select-Object -Last 15 | ForEach-Object Line; exit 1 }
 # libpsl's table generator writes the absolute path of its suffix list into the generated header (used only to look

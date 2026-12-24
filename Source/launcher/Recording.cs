@@ -54,7 +54,7 @@ namespace PlayroomNative
         {
             if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return null;
             var text = new StringBuilder();
-            text.AppendLine("PlayroomNative " + (Updater.Current() ?? "source build") + " performance recording, " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
+            text.AppendLine(Project.Name + " " + (Updater.Current() ?? "source build") + " performance recording, " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
             text.AppendLine();
             text.AppendLine("[pc]");
             var run = ReadLines(Path.Combine(folder, "run.log"));
