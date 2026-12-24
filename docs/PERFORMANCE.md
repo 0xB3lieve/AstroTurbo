@@ -5,10 +5,10 @@ the same PC: Ryzen 7 9800X3D, RTX 5090, Windows 11. No frame limit, no frame gen
 
 Above 120 fps the game itself would run too fast, so these numbers show headroom. For playing, the limit is 120.
 
-## Processor only
+## CPU only
 
-At 640x360, so the graphics card has little to do. In Hard Rain and Ball Rolling the card is still the limit even at this
-size, so the processor gain there is larger than shown.
+At 640x360, so the GPU has little to do. In Hard Rain and Ball Rolling the GPU is still the limit even at this size, so
+the CPU gain there is larger than shown.
 
 | Level | Before | After | Gain |
 |---|---|---|---|
@@ -23,11 +23,10 @@ size, so the processor gain there is larger than shown.
 | Ball Rolling, area 5 | 366 | 564 | 1.5x |
 | **Average** | | | **2.9x** |
 
-## Graphics card only
+## GPU only
 
-At 5120x2880 with the game's own TAA: the fps the graphics card could reach if the
-processor never held it back (measured fps divided by how busy the card was). Beach speedrun was measured in 4K,
-because that level does not run at this test size.
+At 5120x2880 with the game's own TAA: the fps the GPU could reach if the CPU never held it back (measured fps divided by
+GPU usage). Beach speedrun was measured in 4K, because that level does not run at this test size.
 
 | Level | Before | After | Gain |
 |---|---|---|---|
@@ -63,32 +62,78 @@ With the game's own TAA.
 
 No setting, resolution or effect was lowered.
 
-**Processor**
+**CPU: draw calls**
 
-- **Fewer steps per draw.** Nearly all draws take a short path, are prepared ahead on another thread and reuse what did
-  not change.
-- **Uploads in large blocks** instead of many small ones.
-- **No waiting around.** Threads wake up at once, and the two busiest ones have a processor core of their own.
-- **Faster game code.** The physics search, the collision loop, the draw lists and the per-frame memory have faster
-  replacements.
-- **Original instructions on AMD processors** instead of the versions converted for Intel.
-- **Better compiled.** The graphics core is built with clang, link-time optimization and a profile recorded in the game,
-  the system libraries with a newer compiler setup.
+- **Fast draw path for 99.6% of all draws** (counted over 38 level starts). For every shader the engine works out once
+  which pointers, constants and descriptors it reads, so a draw only does those few loads instead of resolving its whole
+  resource state. Draws with vertex buffers, mesh shader draws and particles now take this path too, and so do nearly all
+  draws with DLSS on, which used to send every draw down the slow path.
+- **Draw state reuse.** The state hash leaves out values that change all the time without affecting the setup, such as
+  fast clear colors and the user data address, so consecutive draws find their state again.
+- **Draws resolved ahead.** A second thread looks up the buffers and descriptors of coming draws. Generation counters tell
+  the draw thread whether a result is still valid, and the data of the next draws is prefetched into the CPU cache.
+- **Batched uploads.** Per-draw data is written to normal cached memory, and a copy thread moves it into write-combined
+  GPU memory in larger blocks. Small buffers on the same memory page share one copy.
 
-**Graphics card**
+**CPU: threads**
 
-- **Faster shaders.** The heavy lighting, foliage and shadow shaders read their data directly instead of searching for it.
-- **Fewer interruptions** while a picture is drawn, and less data read back from the card.
-- **DLSS without a detour.** Nearly all draws keep the short path when DLSS is on.
+- **Real thread waits.** On Windows, libc++ implements `std::atomic::wait` by polling with sleeps of up to 8 ms. It now
+  uses `WaitOnAddress`, and `std::shared_mutex` became an SRW lock.
+- **Reserved cores.** The draw thread and the game's main thread each get a physical core through Windows CPU sets, with
+  all other threads of the game kept off. Active from 8 cores, or from 6 cores with SMT.
+- **Yield fix.** A waiting game thread fell into `Sleep(1)`, which takes 1-2 ms, after 512 yields. Now that only happens
+  after 4 ms without work.
+- **Job threads.** The game's TBB pool is fixed at 12 threads for the PS5. On CPUs with fewer cores it now
+  gets one per core, at least four.
+
+**CPU: the game's own code**, replaced in memory when the game starts
+
+- **Physics broadphase** (Sony PhysicsEffects). The search for overlapping bounding boxes is rewritten in AVX2: it tests
+  four pairs of tree nodes at once, only follows those that overlap, and splits large trees over the job threads.
+- **Collision loop.** Pairs were divided into fixed blocks, four per thread, so most threads waited for the slowest block.
+  Threads now take two pairs at a time from a shared counter.
+- **Draw lists.** Two `mfence` instructions per visible object are gone, and counters in the same cache line are updated
+  together.
+- **Per-frame allocator.** The shared counter's cache line is fetched for writing right away instead of travelling between
+  cores twice. Ray tracing BVH builds take larger pieces and divide them locally.
+- **Original AMD instructions.** 4,871 places where `vrcpps`, `vrsqrtps` and `vrsqrtss` had been replaced for Intel CPUs run
+  the PS5's own instructions again on AMD CPUs.
+
+**GPU**
+
+- **Indexed register reads.** Shaders that pick a register by index were translated into a chain of selects over every
+  register it could be, up to 245. The translator now works out the reachable range, tests the likely registers first, puts
+  the rest behind a rarely taken branch, and turns lists that a loop only reads into arrays.
+- **Constants and buffers.** Reads that the draw guarantees to be in range have no bounds check, and other buffer words use
+  a select instead of a branch each. With the change above, CPU Plaza's lighting shader went from 5.99 to 1.58 ms in native
+  4K, and GPU Jungle's main and shadow passes take about half the time.
+- **Fewer render pass breaks.** Uploads found inside a pass are moved in front of it, depth images stay in a layout that
+  allows testing and sampling, and consecutive barriers are merged.
+- **Less compute and read-back.** Compute jobs that only fill an image became clears. Ray tracing is not prepared for jobs
+  without a scene, and only the results in use are copied back. The CPU waits for the exact bytes, not for whole pages.
+- **Cheaper pixel shaders.** Texture usage counters are read without atomics, helper pixel masks are skipped where a group
+  has no triangle edge, and atomic min/max loops stop once nothing changes.
 
 **Stutter**
 
-- **All 2,454 shaders** are taken from your game files and prepared before the first start.
-- **Faster texture copies** while a level loads its next part.
+- **All 2,454 shaders before the first start.** They are read from your `eboot.bin`, translated and compiled as pipeline
+  libraries (`VK_EXT_graphics_pipeline_library`). The first draw only links a finished vertex half and pixel half.
+- **The engine's own shaders** for copies, clears, texture unpacking and DLSS input are compiled at the start and kept on disk.
+- **Streaming on several cores.** Textures from 2 MB and buffers from 1 MB are split into pieces and copied in parallel. A
+  texture that changed in one place only sends the changed rows.
+
+**Build**
+
+- **Graphics core:** clang 21, `-O3`, ThinLTO, AVX2 (`x86-64-v3`) and a profile recorded in the game (PGO).
+- **System libraries:** GCC 15 for AVX2.
+
+The code is in patches [`0022`](../Source/anykyty-patches/0022-faster-graphics-core.patch) (graphics core, shaders),
+[`0023`](../Source/anykyty-patches/0023-faster-system-libraries.patch) (system libraries) and
+[`0024`](../Source/anykyty-patches/0024-playroom-game-code.patch) (game code).
 
 ## Checks
 
 - The rewritten physics search gives the same result as the game's own code: more than 145,000 searches, no difference.
 - Pictures of nine levels were compared by eye with the original: no visible difference.
 - In 35 level starts with an empty driver cache no frame waited for a shader of the game.
-- Not tested: a long play session, AMD and Intel graphics cards, Intel processors.
+- Not tested: a long play session, AMD and Intel GPUs, Intel CPUs.
