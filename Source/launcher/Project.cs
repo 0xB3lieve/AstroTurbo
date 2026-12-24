@@ -7,7 +7,7 @@ namespace PlayroomNative
     {
         public const string Name = "AstroTurbo";
         public const string Repository = "0xB3lieve/AstroTurbo";
-        public const string Version = "0.9.0";
+        public const string Version = "0.9.1";
 
         public const string Page = "https://github.com/" + Repository;
     }

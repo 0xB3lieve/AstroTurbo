@@ -1,0 +1,92 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 9351c74925ec7b5427f860e1df7a7c54041608cb..68af248ea6af825e3285df5b5e14dd3dc30054b3 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -1,4 +1,4 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch and 0027-prepare-waits-for-caches.patch.
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/renderer/helperPrograms.h"
+ #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
+@@ -63,7 +63,9 @@
+ #include <cstring>
+ #include <deque>
+ #include <fmt/format.h>
++#include <future>
+ #include <limits>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <ranges>
+@@ -81,6 +83,7 @@ constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+ constexpr auto SlowCreation             = std::chrono::seconds {5};
+ constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
+ constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
++constexpr auto SaveBeforeExitLimit      = std::chrono::seconds {60};
+ 
+ uint8_t RemapSourceAlphaFactor(uint8_t factor) {
+ 	switch (static_cast<Prospero::BlendFactor>(factor)) {
+@@ -2136,6 +2139,22 @@ void PipelineCache::Save() {
+ 	}
+ }
+ 
++void PipelineCache::SaveBeforeExit() {
++	{
++		std::lock_guard lock(m_driver_cache_mutex);
++		PostDueDriverCache(true);
++	}
++	// The writer takes its jobs in order: once this one runs, everything posted before it is in the files.
++	const auto written = std::make_shared<std::promise<void>>();
++	auto       done    = written->get_future();
++	const auto start   = std::chrono::steady_clock::now();
++	m_store.Post([written] { written->set_value(); });
++	const bool saved = done.wait_for(SaveBeforeExitLimit) == std::future_status::ready;
++	PipelineCacheLog("Vulkan pipeline cache: closing {} ({:.2f} s)",
++	                 saved ? "waited for the caches to be written" : "did not wait any longer for the caches",
++	                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
++}
++
+ void PipelineCache::WriteDriverCache() {
+ 	size_t               size = 0;
+ 	vk::Result           result;
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index fbb96fd7ee1a0e52b2ceb12a2da8d30adc558c74..c21df2bed63d5a21dfd5b43ae97aa9f0524efdc6 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -1,4 +1,4 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch and 0027-prepare-waits-for-caches.patch.
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
+ 
+@@ -439,6 +439,7 @@ public:
+ 	~PipelineCache();
+ 	KYTY_CLASS_NO_COPY(PipelineCache);
+ 	void Save();
++	void SaveBeforeExit();
+ 	static bool HasStartupPipelineData();
+ 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
+ 	                            bool& memory_paused);
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index ad919c33ebcf872b1040d83904a1d7c9fb6284aa..97fc2022fe7ad06c9d63e6bd05f7cb16ab6af5ac 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch and 0026-clean-exit.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch, 0026-clean-exit.patch and
++// 0027-prepare-waits-for-caches.patch.
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ 
+ #include "common/assert.h"
+@@ -92,6 +93,11 @@ void RenderContext::ShutdownGpu() {
+ 	if (m_gpu == nullptr) {
+ 		return;
+ 	}
++	if (const char* only = std::getenv("ANYPS5_PREPARE_ONLY"); only != nullptr && std::strcmp(only, "1") == 0) {
++		// "Prepare shaders": the process ends right after this shutdown, and a cache that is still being written would
++		// be lost with it. A game that was running does not wait: its threads go on until the process ends.
++		m_pipeline_cache.SaveBeforeExit();
++	}
+ 	m_gpu->Shutdown();
+ 	m_gpu_stopped.store(true, std::memory_order_release);
+ 	if (m_command_scheduler.Active()) {

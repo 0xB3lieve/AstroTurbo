@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.9.1 — 2026-12-24
+
+- **Fixed: Prepare shaders lost part of its work.** The engine writes the graphics driver's shader cache in the
+  background, and the program closed before that was finished: `_PipelineCache` kept a `PPSA01325.bin.tmp` instead of
+  `PPSA01325.bin`, and the next start had to build those programs again. Prepare shaders now waits until the caches
+  are written (patch `0027`).
+
 ## v0.9.0 — 2026-12-24
 
 First version of AstroTurbo, based on PlayroomNative v0.3.15-preview.

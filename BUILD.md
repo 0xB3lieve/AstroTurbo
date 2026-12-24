@@ -221,7 +221,7 @@ The name, the address and the version are in `Source/launcher/Project.cs`, and n
 ```powershell
 powershell -File Tools\build_anykyty.ps1 -Setup -DownloadToolchain
 powershell -File Tools\package_release.ps1
-powershell -File Tools\release_notes.ps1 -Tag v0.9.0 -Out release-notes.md
+powershell -File Tools\release_notes.ps1 -Tag v0.9.1 -Out release-notes.md
 ```
 
 `Tools/package_release.ps1` makes `Build/package/<name>-v<version>-Windows-x64.zip`. It refuses a package that contains
