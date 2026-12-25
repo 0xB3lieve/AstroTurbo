@@ -20,6 +20,12 @@ settings live in `PlayroomNative.settings.json` beside it, a JSON file you can a
 
 Command line and every option: [BUILD.md](../BUILD.md#launcher) (`--page <section>` opens a section).
 
+**Frame rate limit 120 FPS** keeps the PS5's game timing: the game moves in steps of 1/60 s and the engine draws a second,
+predicted picture after each one, with the newest controller input. Every display works, but one below 120 Hz cannot show
+all of the pictures. A PC that cannot manage 120 draws fewer of them at the same game speed, as long as the processor
+can calculate 60 steps a second. **Game timing** has no effect
+there, so the launcher greys it out.
+
 **Upscale type** defaults to **Game Original (TAA)**. Choose **DLSS** to select Quality, Balanced, Performance, or Ultra Performance. **Resolution** still controls the output size and **Output filter** retains the existing presentation filters.
 
 **Aspect ratio** (Graphics) widens the picture for 21:9 and 21:10 displays and gives 16:10 displays a taller view: the game's camera is told the new shape, the window is stretched to the display, and the HUD, the menus and the map stay a centered 16:9. Use a window or full screen of the same shape (for example 3440 x 1440 for 21:9, 1920 x 1200 for 16:10). The scene is still drawn into a 16:9 picture (3840 x 2160 or 1920 x 1080) that is stretched, so on a very wide display it is a little softer sideways than a native render; the HUD centering also covers DLSS's replayed HUD (not tested yet). The first Play with a new ratio prepares and caches a matching executable, like a DLSS mode. Full-screen 2D screens (the title screen) stay a centered 16:9 picture with its edge colors extended. See [PATCHES.md](../PATCHES.md#aspect-ratio).
@@ -104,9 +110,10 @@ On top of a pinned AnyKyty, this project adds:
 
 ## Known issues
 
-- **120 FPS is the highest rate offered.** The game moves by at least 1/120 s per frame, so above 120 FPS it would run
-  too fast. At 120 FPS walking and jumping match 60 FPS; on slides (Cooling Springs, for example) Astro
-  gets about 10-20% further. Choose 60 FPS for the exact PS5 behaviour.
+- **120 FPS is the highest rate offered.** Every second picture is a prediction of where things are 1/120 s after the
+  game's last step. When something changes its direction all at once, that one picture can show it a few centimetres
+  beside its real way. The game itself is not affected; choose 60 FPS if you notice it. Boss fights, cutscenes, speedrun
+  timers and levels played from start to finish have not been tested at 120 FPS yet.
 - **Memory use looks high** (17-21 GB in Task Manager): most of it is the PS5's 16 GB of shared memory, mapped as one
   block, and game files mapped from disk. Windows can page that out. The game's own memory is about 7 GB.
 - **Clouds on AMD Radeon cards** can look flat and jagged. This comes from the base project; see its issues.

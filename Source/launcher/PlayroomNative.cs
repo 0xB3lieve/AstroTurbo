@@ -37,7 +37,7 @@ namespace PlayroomNative
             new[] { "dumpDir", "" },
             new[] { "resolution", "auto" },          // auto | <width>x<height>     -> APS5_OUTPUT_RESOLUTION
             new[] { "window", "windowed" },          // windowed | fullscreen | borderless -> ANYPS5_FULLSCREEN
-            new[] { "fpsLimit", "0" },               // 0 (60, like the PS5) | 30 | 120 | ... -> ANYPS5_FPS_LIMIT, ANYPS5_VBLANK_HZ above 60
+            new[] { "fpsLimit", "0" },               // 0 (60, like the PS5) | 30 | 120 | ... -> ANYPS5_FPS_LIMIT, above 60 ANYPS5_VBLANK_HZ, at 120 ANYPS5_EXTRA_PICTURES
             new[] { "timestep", "realtime" },        // realtime | fixed: game steps of 1/60 s as on PS5, at 60 FPS (game patch)
             new[] { "presentMode", "Mailbox" },      // Mailbox | Fifo (VSync) | Immediate -> KYTY_PRESENT_MODE
             new[] { "upscaleType", "original" },
@@ -126,7 +126,8 @@ namespace PlayroomNative
         }
 
         // "fixed": the game moves 1/60 s every frame, as on the PS5, at a frame rate held to 60 (the timestep_* patches
-        // of PPSA01325.toml left out). "realtime": each frame moves by the time it took, at any frame rate.
+        // of PPSA01325.toml left out). "realtime": each frame moves by the time it took, at any frame rate; at 120 FPS the
+        // game's steps are 1/60 s all the same, with predicted pictures between them.
         public bool FixedTimestep { get { return string.Equals(this["timestep"].Trim(), "fixed", StringComparison.OrdinalIgnoreCase); } }
 
         // The Hardware ray tracing box: the default "1" (Auto) shows ticked, and unticked on an AMD card, where Auto is off.
@@ -325,9 +326,11 @@ namespace PlayroomNative
             if (settings.FixedTimestep) env["ANYPS5_FPS_LIMIT"] = "60";
             else if (double.TryParse(settings["fpsLimit"], NumberStyles.Float, CultureInfo.InvariantCulture, out fps) && fps >= 0.5)
             {
-                // The game shows one frame per refresh of the display it sees, 60 a second. It moves at least 1/120 s per
-                // frame, so more than 120 frames a second would make it run too fast: 120 is the highest rate offered.
+                // The game shows one frame per refresh of the display it sees, 60 a second. At 120 it still moves in steps
+                // of 1/60 s, and the engine draws a predicted picture after each. A rate between 60 and 120 can only be
+                // written into the settings file by hand: then each frame moves the game by the time it took.
                 if (fps > 60) env["ANYPS5_VBLANK_HZ"] = "120";
+                if (fps >= 120) env["ANYPS5_EXTRA_PICTURES"] = "1";
                 if (fps < 120) env["ANYPS5_FPS_LIMIT"] = fps.ToString(CultureInfo.InvariantCulture);
             }
             var present = settings["presentMode"].Trim();

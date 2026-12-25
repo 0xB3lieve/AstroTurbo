@@ -33,7 +33,8 @@ Some physics depends on the step size, not only on the elapsed time: players rep
 streams, rolling-ball jumps going too far, falls through the floor in the first dinosaur fight and through the raised
 floor of CPU Plaza, changing with the frame rate. The launcher's **Game timing → Like PS5** relinks a variant without
 the three `timestep_*` entries (`AstroPlayroom-…fixed60.exe`) and holds the frame rate at 60, so every step is 1/60 s
-as on the console.
+as on the console. **120 FPS** keeps the normal program and sets the step to exactly 1/60 s from outside (engine patch
+`0028`), with a predicted picture after each step.
 
 `timestep_cave` lives in the zero tail of the text segment (`0x1f36b00`–`0x1f38000`), which
 `Tools/prepare_eboot.py` (or its C# port in the launcher) makes file-backed in the build copy of `eboot.elf` before
@@ -118,6 +119,15 @@ The AnyKyty source is used with the project patches in `Source/anykyty-patches/`
 | `0024-playroom-game-code.patch` | Replacements for a few heavy pieces of the game's own code (physics pair search, collision loop, draw lists, per-frame memory). Each one looks for its place in the program, checks it, and stays off if it does not match. |
 | `0025-prepare-shaders-first.patch` | The progress shown before the first start counts every shader job and stays until the last one is done. `ANYPS5_PREPARE_ONLY=1` (the launcher's **Prepare shaders**) prepares them and closes without starting the game. |
 | `0026-clean-exit.patch` | When the game is closed, a game thread that still needs the stopped graphics core waits for the end of the process instead of ending it with a fatal error (code 321). |
+| `0027-prepare-waits-for-caches.patch` | Prepare shaders waits until the shader caches are written before it closes. |
+| `0028-120-fps-extra-pictures.patch` | `ANYPS5_EXTRA_PICTURES=1` with `ANYPS5_VBLANK_HZ=120` (the launcher's **120 FPS**): steps of exactly 1/60 s and a predicted, fully drawn picture after each one, started just in time for the screen. For all rates: the picture the graphics thread has prepared for the window is used instead of being copied a second time, large textures are copied to the card in one piece before they are unpacked, and `ANYPS5_WINDOW_ASIDE=1` keeps the window of a test run off the screen without taking the focus. |
+
+The 120 FPS mode (`0028`) can be switched off in parts, for finding the reason of a fault: `ANYPS5_EXTRA_PICTURES=0` all of it,
+`ANYPS5_EXTRA_INPUT=0` the newest input, `ANYPS5_EXTRA_LIMBS=0` Astro's animation, `ANYPS5_EXTRA_CARRY=0` what he stands on or
+holds, `ANYPS5_EXTRA_OTHERS=0` all other objects, `ANYPS5_EXTRA_STOP=0` the check for floors and walls, `ANYPS5_EXTRA_LATE=0`
+starting the extra picture later, `ANYPS5_EXTRA_FIT=0` fewer pictures on slower PCs, `ANYPS5_EXTRA_DROP=0` leaving out late ones,
+`ANYPS5_STEP_PACE=0` starting steps just in time, `ANYPS5_STEP_SKIP=0` steps without a picture below 60 FPS, `ANYPS5_EXTRA_CHECK=0` the check that the game is unchanged after each
+extra picture.
 
 The build also maps source paths to relative ones (`-ffile-prefix-map`) so the binaries carry no build-machine folder
 names.

@@ -72,7 +72,7 @@
     {
       "id": "fps",
       "label": "Frame rate limit",
-      "help": "120 FPS needs a display with 120 Hz or more. 30 FPS is the steadiest.",
+      "help": "120 FPS: the game moves in steps of 1/60 s, as on the PS5, and shows a predicted picture after each one. Every display works, but one below 120 Hz cannot show all of them. 30 FPS is the steadiest.",
       "group": "Graphics",
       "choices": [
         { "label": "60 FPS (like the PS5)", "set": { "fpsLimit": "0" } },

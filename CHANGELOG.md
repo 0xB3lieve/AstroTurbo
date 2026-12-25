@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.10.0 — 2026-12-25
+
+- **120 FPS with the PS5's exact game timing.** The game used to take steps of 1/120 s at 120 FPS, which carried Astro
+  further on slides. It now always moves in steps of 1/60 s, and the engine draws a second picture between two steps from a
+  prediction with the newest controller input (patch `0028`). 60 stays the default.
+- **Less input lag at 120 FPS**: camera and jumping about 15 ms instead of 50, walking about 30 instead of 60 (from the press
+  until the picture is in the window).
+- **Slower PCs keep the game's speed at 120 FPS**: they show fewer pictures instead.
+- **Not tested yet at 120 FPS:** boss fights, cutscenes, speedrun timers and levels played from start to finish.
+- **Corrected:** 120 FPS does not need a 120 Hz display. A slower one cannot show every picture, but the mode works.
+- **Fixed:** the picture prepared for the window was never found and copied a second time for every frame.
+- **Shorter hitch when a level loads large textures.**
+
 ## v0.9.1 — 2026-12-24
 
 - **Fixed: Prepare shaders lost part of its work.** The engine writes the graphics driver's shader cache in the

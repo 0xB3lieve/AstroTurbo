@@ -1,0 +1,3331 @@
+diff --git a/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 27192950b949fbd117a1293fe536a91e599d50db..a217e1dbe1d0b5fd344ea4ac979db82df0f4ddf5 100644
+--- a/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #include "graphics/guest_gpu/graphicsRun.h"
+ 
+ #include "common/assert.h"
+@@ -3406,6 +3407,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
+ #if defined(ANYPS5_KYTY)
+ 		GetScheduler().DeferFlipCompletion(
+ 		    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
++		GetScheduler().DeferHostOperation(
++		    [&renderer = m_renderer, request] { renderer.GetVideoOut().CardDone(request); }, true);
+ #else
+ 		GetScheduler().DeferHostOperation(
+ 		    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); },
+@@ -3440,6 +3443,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+ #if defined(ANYPS5_KYTY)
+ 		GetScheduler().DeferFlipCompletion(
+ 		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
++		GetScheduler().DeferHostOperation(
++		    [this, request_id] { m_renderer.GetVideoOut().CardDone(request_id); }, true);
+ #else
+ 		GetScheduler().DeferHostOperation(
+ 		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); }, true);
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 6ddff0e1b5f7f513610ae1796b33b06c8d3642e3..cbfc556b3056ca76c38b6bb7b8dcdf537dee13bb 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #include "graphics/host_gpu/renderer/slowLog.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ 
+@@ -1932,7 +1933,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+ 		     image.backing.samples != 1)) {
+ 			EXIT("TextureCache: invalid color-attachment upload\n");
+ 		}
+-		auto       linear = m_tiler.Detile(source.Handle(), source_offset, info);
++		auto       linear = m_tiler.Detile(source.Handle(), source_offset, info, !source.IsDeviceLocal());
+ 		if (IsPromotedR8(info)) {
+ 			if (info.IsTiled()) {
+ 				linear.size = Common::AlignUp(linear.size, uint64_t {4});
+@@ -1970,7 +1971,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+ 	}
+ 	const auto layers          = info.resources.layers;
+ 	const auto full_slice_size = info.linear_slice_stride;
+-	auto       linear          = m_tiler.Detile(source.Handle(), source_offset, info);
++	auto       linear          = m_tiler.Detile(source.Handle(), source_offset, info, !source.IsDeviceLocal());
+ 	auto       copies          = info.BufferCopies(linear.offset);
+ 	if (image.depth_id) {
+ 		for (auto& copy: copies) {
+diff --git a/core/kyty/graphics/host_gpu/renderer/image/tiler.cpp b/core/kyty/graphics/host_gpu/renderer/image/tiler.cpp
+index a32bbed8024687f2456d9a7370becd92068a4860..71066a80396da79dbb7c13ccb45fce3c1549cb86 100644
+--- a/core/kyty/graphics/host_gpu/renderer/image/tiler.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/image/tiler.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #include "graphics/host_gpu/renderer/image/tiler.h"
+ 
+ #include "common/alignment.h"
+@@ -372,8 +373,50 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
+ 	                        &barriers[1], 0, nullptr);
+ }
+ 
++// New textures lie in the computer's memory. Read from there in small pieces, tens of megabytes keep the card busy for more than a whole
++// frame. So a large one goes to the card's own memory in one copy first, and is put in order there. KYTY_DETILE_VIA_VRAM=0: as before
++static bool GatherWanted(uint64_t size) {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_DETILE_VIA_VRAM");
++		return value == nullptr || value[0] != '0';
++	}();
++	return enabled && size >= uint64_t {256} << 10 && size % 4 == 0;
++}
++
++void TileManager::Gather(vk::Buffer& tiled, uint64_t& offset, uint64_t size) {
++	if (!m_gather || m_gather->Size() < size) {
++		if (m_gather) {
++			m_scheduler.DeferHostOperation([old = std::move(m_gather)]() mutable { old.reset(); });
++		}
++		m_gather = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
++		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
++		    std::max(size, uint64_t {32} << 20));
++	}
++	m_scheduler.EndRendering();
++	auto                    command = m_scheduler.Current().Handle();
++	vk::BufferMemoryBarrier barriers[2] {};
++	for (auto& barrier: barriers) {
++		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		barrier.size                = size;
++	}
++	barriers[0].buffer        = tiled;
++	barriers[0].offset        = offset;
++	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
++	barriers[0].dstAccessMask = vk::AccessFlagBits::eTransferRead;
++	barriers[1].buffer        = m_gather->Handle();
++	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferWrite;
++	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferWrite;
++	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
++	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 2, barriers, 0, nullptr);
++	const vk::BufferCopy region {offset, 0, size};
++	command.copyBuffer(tiled, m_gather->Handle(), 1, &region);
++	tiled  = m_gather->Handle();
++	offset = 0;
++}
++
+ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
+-                                        const ImageInfo& info) {
++                                        const ImageInfo& info, bool far_away) {
+ 	if (!info.IsTiled()) {
+ 		const Result source {tiled, tiled_offset, info.data.size};
+ 		return info.GetColorTransform() == ColorTransform::None
+@@ -381,9 +424,14 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
+ 		           : TransformColor(source, info.GetColorTransform(), true);
+ 	}
+ 	const auto linear_capacity = info.LinearSize();
+-	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
++	const bool gathered      = far_away && GatherWanted(info.data.size);
++	uint64_t   source_offset = tiled_offset;
++	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, gathered ? 0 : tiled_offset, 0);
+ 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
+-	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
++	if (gathered) {
++		Gather(tiled, source_offset, info.data.size);
++	}
++	Record(tiled, gathered ? 0 : tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
+ 	return {scratch.buffer, 0, linear_capacity};
+ }
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/image/tiler.h b/core/kyty/graphics/host_gpu/renderer/image/tiler.h
+index 342830ffe40e67dd9665dd2b7fc3e2317ad03e48..e0f4244a5cfb2203d89e7a66ea5290b1a0372726 100644
+--- a/core/kyty/graphics/host_gpu/renderer/image/tiler.h
++++ b/core/kyty/graphics/host_gpu/renderer/image/tiler.h
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TILER_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TILER_H_
+ 
+@@ -46,7 +47,7 @@ public:
+ 	~TileManager();
+ 	KYTY_CLASS_NO_COPY(TileManager);
+ 
+-	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info);
++	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info, bool far_away = false);
+ 	[[nodiscard]] Result DetileLayers(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info,
+ 	                                  uint32_t first, uint32_t count);
+ 	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, vk::Buffer tiled,
+@@ -137,6 +138,7 @@ private:
+ 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
+ 	                             const ImageInfo& info, uint32_t levels, uint64_t source_offset,
+ 	                             uint64_t target_offset, const LayerRun* run = nullptr);
++	void                 Gather(vk::Buffer& tiled, uint64_t& offset, uint64_t size);
+ 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
+ 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
+ 	                            const Tiling& tiling);
+@@ -172,6 +174,7 @@ private:
+ 	CommandScheduler&                       m_scheduler;
+ 	StreamBuffer&                           m_stream_buffer;
+ 	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
++	std::unique_ptr<Buffer>                 m_gather; // tiled data that has come from the computer's memory
+ 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
+ 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
+ 	std::array<Lazy, PipelineCount>         m_pipelines;
+diff --git a/core/kyty/graphics/host_gpu/renderer/render.h b/core/kyty/graphics/host_gpu/renderer/render.h
+index 98c5d763965e12ccc4c60eeb993a7c313e1dcc85..29d52bab652abca4f515889e92cccf4d72f95354 100644
+--- a/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
+ 
+@@ -850,7 +851,8 @@ private:
+ 	std::array<std::atomic<uint64_t>, 16384> m_table_drawn {};
+ 	std::atomic<bool>                        m_table_drew_draws {false};
+ 	std::array<std::atomic<uint64_t>, 16384> m_table_mixed_until {};
+-	std::array<uint8_t, 16384>               m_table_mixed_score {}; // refusals against draws of the pair, execution thread only
++	struct TablePairShare { uint32_t frame = 0; uint16_t drawn = 0, refused = 0; };
++	std::array<TablePairShare, 16384>        m_table_pair_share {}; // the pair's draws in this frame, execution thread only
+ 	std::array<uint64_t, 4096> m_table_refused {};
+ 	std::array<uint64_t, 4096> m_table_refused_generation {};
+ 	std::array<const char*, 4096> m_table_refused_why {};
+diff --git a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index 486fb848b00a39b071bbfa244832dd7454ed3c18..17ffd56bba816974cb5bda6b747118a204f73b97 100644
+--- a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ using HashedKey = NativeXprKeyHash;
+ 
+ static uint64_t TableValidity(const Image& image) {
+@@ -3076,28 +3077,35 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
+                                  const uint32_t* run_offsets, const DrawAutoArgs* mesh) {
+ 	bool drawn   = false;
+ 	bool passing = false; // refused for this one draw: the pair's next draws are the table's again
+-	static constexpr uint64_t TableMixedFrames  = 120;
+-	static constexpr uint32_t TableMixedRefusal = 6;
+-	static const uint32_t     TableMixedLimit   = [] {
+-        const char* text = std::getenv("KYTY_TABLE_MIXED_LIMIT");
+-        return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 48u;
++	static constexpr uint64_t TableMixedFrames = 4;
++	// Percent of a pair's draws in a frame the table has to refuse before all of them are prepared ahead (over 100: never)
++	static const uint32_t TableMixedShare = [] {
++        const char* text = std::getenv("KYTY_TABLE_MIXED_SHARE");
++        return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 50u;
+ 	}();
+ 	struct DrawnHint {
+ 		std::atomic<uint64_t>& slot;
+ 		std::atomic<uint64_t>& mixed;
+-		uint8_t&               score;
++		TablePairShare&        share;
+ 		const uint64_t         tag;
+ 		const uint64_t         frame;
+ 		const bool&            drawn;
+ 		const bool&            passing;
+ 		~DrawnHint() {
+ 			const bool was = slot.load(std::memory_order_relaxed) == tag;
+-			// Preparing every draw of a pair ahead only pays when the table refuses a good share of them
+-			if (was && !drawn && !passing) {
+-				score = static_cast<uint8_t>(std::min<uint32_t>(score + TableMixedRefusal, 255u));
+-				if (score >= TableMixedLimit) mixed.store(frame + TableMixedFrames, std::memory_order_relaxed);
+-			} else if (was && drawn && score != 0) {
+-				--score;
++			// Preparing every draw of a pair ahead only pays when the table refuses a good share of them. A few refused in a
++			// row say nothing about the thousands that follow: the thread that prepares would hold up all the others for them
++			if (was) {
++				if (share.frame != static_cast<uint32_t>(frame)) {
++					const uint32_t all = uint32_t {share.drawn} + share.refused;
++					if (share.refused != 0 && share.refused * 100u >= all * TableMixedShare) mixed.store(frame + TableMixedFrames, std::memory_order_relaxed);
++					share = {static_cast<uint32_t>(frame), 0, 0};
++				}
++				if (drawn) {
++					if (share.drawn != 0xffff) ++share.drawn;
++				} else if (!passing && share.refused != 0xffff) {
++					++share.refused;
++				}
+ 			}
+ 			if (!was && drawn) slot.store(tag, std::memory_order_relaxed);
+ 		}
+@@ -3106,7 +3114,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
+ 	const auto      likely_slot = (likely_tag >> 40u) & (m_table_drawn.size() - 1);
+ 	__builtin_prefetch(&m_table_drawn[likely_slot]);
+ 	__builtin_prefetch(&m_table_mixed_until[likely_slot]);
+-	const DrawnHint hint {m_table_drawn[likely_slot], m_table_mixed_until[likely_slot], m_table_mixed_score[likely_slot], likely_tag, m_context.FrameNumber(), drawn, passing};
++	const DrawnHint hint {m_table_drawn[likely_slot], m_table_mixed_until[likely_slot], m_table_pair_share[likely_slot], likely_tag, m_context.FrameNumber(), drawn, passing};
+ 	struct Timed {
+ 		const uint64_t started;
+ 		const bool&    drawn;
+diff --git a/core/kyty/graphics/presentation/presenter.h b/core/kyty/graphics/presentation/presenter.h
+index 9cc3febd6ecef97eef924eea53358bf63c8048c5..721efa4e2a18f6eef657c3523033eb767e7a851d 100644
+--- a/core/kyty/graphics/presentation/presenter.h
++++ b/core/kyty/graphics/presentation/presenter.h
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_PRESENTER_H_
+ #define EMULATOR_SRC_GRAPHICS_PRESENTATION_PRESENTER_H_
+ 
+@@ -42,6 +43,10 @@ public:
+ 	void                         Discard(Frame& frame);
+ #if defined(ANYPS5_KYTY)
+ 	void AttachSurface();
++	// Is called once, after the next picture is copied to the window and before it is shown: the wait for its moment
++	// belongs there, because a copy that starts at that moment has to wait for what the graphics card is doing.
++	// While it waits for the graphics card, idle is called about every 10 ms.
++	void BeforeShow(void (*call)(void*), void* context, void (*idle)()) noexcept;
+ #endif
+ 
+ private:
+diff --git a/core/kyty/graphics/presentation/videoOut.h b/core/kyty/graphics/presentation/videoOut.h
+index 24ec60332b85907ef24ed5e241eaa2d820af3f45..6acbcf6dc9bab202c80d8596a4a487a9f809f327 100644
+--- a/core/kyty/graphics/presentation/videoOut.h
++++ b/core/kyty/graphics/presentation/videoOut.h
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_VIDEOOUT_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_VIDEOOUT_H_
+ 
+@@ -35,6 +36,7 @@ public:
+ 	                       int64_t flip_arg, uint64_t& request_id);
+ 	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
+ 	void CompleteFlip(uint64_t request_id);
++	void CardDone(uint64_t request_id);
+ 	void WaitForSubmitSlot(int handle);
+ 	void WaitFlipDone(const uint64_t* label);
+ 
+diff --git a/core/kyty/graphics/presentation/window/swapchain.cpp b/core/kyty/graphics/presentation/window/swapchain.cpp
+index a1bab4cec52ab73241e38aa6aa5f1e8d1e4c1faa..bb0899060ecf3b08d0feea1baddd2002f1210f1f 100644
+--- a/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #include "common/assert.h"
+ #include "common/common.h"
+ #include "common/debugCounters.h"
+@@ -44,6 +45,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+ 
+@@ -554,6 +556,9 @@ struct Presenter::Impl {
+ 	WindowContext&        window;
+ 	Swapchain             swapchain;
+ 	CommandScheduler      present_scheduler;
++	void (*before_show)(void*) = nullptr;
++	void* before_show_context  = nullptr;
++	void (*before_show_idle)() = nullptr;
+ 	FramePool             frames;
+ 	std::mutex            present_mutex;
+ 	Swapchain::Status     recovery = Swapchain::Status::Success;
+@@ -1897,6 +1902,12 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
+ Presenter::~Presenter() = default;
+ 
+ #if defined(ANYPS5_KYTY)
++void Presenter::BeforeShow(void (*call)(void*), void* context, void (*idle)()) noexcept {
++	m_impl->before_show         = call;
++	m_impl->before_show_context = context;
++	m_impl->before_show_idle    = idle;
++}
++
+ void Presenter::AttachSurface() {
+ 	std::lock_guard lock(m_impl->present_mutex);
+ 	EXIT_IF(m_impl->window.surface == nullptr || m_impl->swapchain.ImageCount() != 0);
+@@ -2023,6 +2034,9 @@ void Presenter::ClearLayer(int bus) {
+ 	}
+ }
+ 
++#if defined(ANYPS5_KYTY)
++extern "C" void LibcScreenTook_nid_no_patch(std::int64_t time) noexcept;
++#endif
+ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 	const bool repeat = flip_ready != nullptr;
+ 	KYTY_PROFILER_FUNCTION();
+@@ -2049,6 +2063,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 		if (swapchain.ImageCount() == 0 || (repeat && flip_ready(context))) {
+ 			return false;
+ 		}
++		const auto acquire_began = std::chrono::steady_clock::now();
+ 		auto status = [&] {
+ 			ScopedTimer acquire_time(Counter::PresentAcquireNs);
+ 			return swapchain.AcquireNextImage(present_scheduler, repeat);
+@@ -2059,6 +2074,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 			if (repeat) return false;
+ 			continue;
+ 		}
++		auto screen_took = std::chrono::steady_clock::now() - acquire_began;
+ 		auto&      command = present_scheduler.BeginCommand();
+ 		const bool draw_system_overlay = [&] {
+ 			ScopedTimer overlay_time(Counter::OverlayNs);
+@@ -2095,7 +2111,27 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 		}
+ 		if (!tagged) ResetPlayroomFg();
+ #endif
++#if defined(ANYPS5_KYTY)
++		// The picture's moment is decided when the graphics card has finished it, and no more than one waits here
++		if (!repeat) {
++			const auto                  finished = present_scheduler.GetMasterSemaphore().Handle();
++			const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1, .pSemaphores = &finished, .pValues = &tick};
++			while (!present_scheduler.IsFree(tick)) {
++				const auto result = window.graphic_ctx.device.waitSemaphores(&wait, 10'000'000);
++				if (result == vk::Result::eSuccess) break;
++				if (result != vk::Result::eTimeout) RequireVulkanSuccess(result, "wait for the picture");
++				if (before_show_idle != nullptr) before_show_idle();
++			}
++			if (before_show != nullptr) std::exchange(before_show, nullptr)(before_show_context);
++		}
++#endif
++		const auto show_began = std::chrono::steady_clock::now();
+ 		status = swapchain.Present(repeat);
++#if defined(ANYPS5_KYTY)
++		// With VSync the window takes no picture before the screen has shown the last ones: the pace of the pictures must know
++		screen_took += std::chrono::steady_clock::now() - show_began;
++		if (!repeat) LibcScreenTook_nid_no_patch(std::chrono::duration_cast<std::chrono::nanoseconds>(screen_took).count());
++#endif
+ #if defined(ANYPS5_KYTY)
+ 		if (tagged) {
+ 			fg->sdk_lease = callbacks.after_present(status == Swapchain::Status::Success);
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp b/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp
+index 7644a30a1b4fcafba654a47b9c4c7246a2079991..5bc200da47ef235aeaeb3a7e5e46b127baa2d5db 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_PRESENTATION_HPP
+ #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_PRESENTATION_HPP
+ 
+@@ -30,6 +31,8 @@ struct PresentationWindow {
+     void (*pumpEvents)() = nullptr;
+     bool (*recentFlip)() = nullptr;
+     void* native_window = nullptr;
++    void (*beforeShow)(void* context) = nullptr; // the picture is copied to the window, now it is about to be shown; gets the context of the call
++    bool drop = false; // the picture comes too late: it is taken from the queue, but not shown
+ };
+ 
+ }
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/include/VideoOutput.hpp b/core/libs/prx/libSceAgcDriver/Execution/include/VideoOutput.hpp
+index d8ff32843af4d4bf497165221a62ac5bb4247de3..b46f7583aaa3a44d61783bdcf64bf9dd45d80641 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/include/VideoOutput.hpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/include/VideoOutput.hpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_VIDEOOUTPUT_HPP
+ #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_VIDEOOUTPUT_HPP
+ 
+@@ -47,6 +48,8 @@ public:
+     virtual std::optional<DisplayBuffer> Source() {
+         throw std::runtime_error("VideoOut: this flip request does not describe its display buffer");
+     }
++    // What the window names when it shows this request; a request handed on from another library keeps the name it has there
++    virtual const void* Owner() const { return dynamic_cast<const void*>(this); }
+ };
+ 
+ class IVideoOutput {
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp
+index cf01b3bdb89f4d6c9520d7ff411c9ce29ff85986..e92a063f3f9eb0a26e5614d1c039153258c2cb31 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #include "prx/libSceAgcDriver/KytyShim/dll/Trampoline.hpp"
+ #include "prx/libSceAgcDriver/KytyShim/include/KytyDll.h"
+ 
+@@ -146,7 +147,7 @@ KytyDllDisplayBuffer ToBuffer(const AgcDriver::DisplayBuffer& buffer) {
+ }
+ 
+ AgcDriver::PresentationWindow ToWindow(const KytyDllWindow& window) {
+-    return {window.context, std::span<const char* const>(window.extensions, window.extension_count), window.create_surface, window.get_drawable_size, window.width, window.height, nullptr, window.idle, window.pump_events, window.recent_flip};
++    return {window.context, std::span<const char* const>(window.extensions, window.extension_count), window.create_surface, window.get_drawable_size, window.width, window.height, nullptr, window.idle, window.pump_events, window.recent_flip, nullptr, window.before_show, window.drop};
+ }
+ 
+ std::string HostPath(std::size_t (*resolve)(const char*, char*, std::size_t), const char* path) {
+@@ -172,7 +173,7 @@ private:
+ 
+ class HostFlipRequest final : public AgcDriver::IFlipRequest {
+ public:
+-    explicit HostFlipRequest(KytyDllFlipRequest* request) : m_request(request) {}
++    HostFlipRequest(KytyDllFlipRequest* request, const void* owner) : m_request(request), m_owner(owner) {}
+     ~HostFlipRequest() override { Host(__func__)->flip_release(m_request); }
+ 
+     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
+@@ -191,6 +192,8 @@ public:
+         return ToBuffer(source);
+     }
+ 
++    const void* Owner() const override { return m_owner; }
++
+     static std::string Message(std::exception_ptr error) noexcept {
+         try {
+             if (error) std::rethrow_exception(error);
+@@ -203,6 +206,7 @@ public:
+ 
+ private:
+     KytyDllFlipRequest* m_request;
++    const void* m_owner;
+ };
+ 
+ class HostVideoOutput final : public AgcDriver::IVideoOutput {
+@@ -230,9 +234,10 @@ private:
+     std::shared_ptr<AgcDriver::IFlipRequest> Make(const AgcDriver::FlipInfo& info, bool tryOnly) {
+         const auto flip = ToFlip(info);
+         KytyDllFlipRequest* request = nullptr;
+-        Check(Host(__func__)->video_reserve(m_output, &flip, tryOnly, &request));
++        const void* owner = nullptr;
++        Check(Host(__func__)->video_reserve(m_output, &flip, tryOnly, &request, &owner));
+         if (request == nullptr) return nullptr;
+-        return std::make_shared<HostFlipRequest>(request);
++        return std::make_shared<HostFlipRequest>(request, owner);
+     }
+ 
+     KytyDllVideoOutput* m_output;
+@@ -584,6 +589,14 @@ void LibcRunReportFramePresented_nid_no_patch() noexcept {
+     Host(__func__)->run_report_frame_presented();
+ }
+ 
++extern "C" void LibcPictureDone_nid_no_patch(std::int64_t picture) noexcept {
++    Host(__func__)->picture_done(picture);
++}
++
++extern "C" void LibcScreenTook_nid_no_patch(std::int64_t time) noexcept {
++    Host(__func__)->screen_took(time);
++}
++
+ KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {
+     auto* queue = Host(__func__)->equeue_pin(eq);
+     if (queue == nullptr) return {};
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/host/DllHost.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/host/DllHost.cpp
+index 0b874052ad71ab6b0075edb0c972bb427458edd2..8412ef7f75a0edb7f109fb35a0c6fa10804dbe2f 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/host/DllHost.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/host/DllHost.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #include "prx/libSceAgcDriver/KytyShim/host/DllCreate.hpp"
+ #include "prx/libSceAgcDriver/KytyShim/include/KytyDll.h"
+ 
+@@ -17,6 +18,7 @@
+ #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
++#include "prx/libc/include/StepPace.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libc/include/GuestAllocations.hpp"
+ #include "prx/libc/include/GuestArena.hpp"
+@@ -120,7 +122,7 @@ KytyDllDisplayBuffer ToSeam(const AgcDriver::DisplayBuffer& buffer) {
+ }
+ 
+ KytyDllWindow ToSeam(const AgcDriver::PresentationWindow& window) {
+-    return {window.context, window.extensions.data(), window.extensions.size(), window.createSurface, window.getDrawableSize, window.width, window.height, window.idle, window.pumpEvents, window.recentFlip};
++    return {window.context, window.extensions.data(), window.extensions.size(), window.createSurface, window.getDrawableSize, window.width, window.height, window.idle, window.pumpEvents, window.recentFlip, window.beforeShow, window.drop};
+ }
+ 
+ KytyDllKernelEvent ToSeam(const KernelEvent& event) {
+@@ -241,6 +243,8 @@ KytyDllHost MakeHost() {
+     host.kernel_resume_guest_clock = [] { KernelResumeGuestClock_nid_no_patch(); };
+     host.run_report_set_gpu = [](std::uint32_t vendorId, const char* name, const char* driver, std::uint32_t apiVersion) { LibcRunReportSetGpu_nid_no_patch(vendorId, name, driver, apiVersion); };
+     host.run_report_frame_presented = [] { LibcRunReportFramePresented_nid_no_patch(); };
++    host.picture_done = [](std::int64_t picture) { LibcPictureDone_nid_no_patch(picture); };
++    host.screen_took = [](std::int64_t time) { LibcScreenTook_nid_no_patch(time); };
+     host.equeue_add_event = [](std::int64_t eq, const KytyDllEqueueEvent* event, int* result) {
+         return Guard([&] {
+             KernelEqueueEvent ours;
+@@ -295,10 +299,11 @@ KytyDllHost MakeHost() {
+             return true;
+         });
+     };
+-    host.video_reserve = [](KytyDllVideoOutput* output, const KytyDllFlipInfo* info, bool tryOnly, KytyDllFlipRequest** request) {
++    host.video_reserve = [](KytyDllVideoOutput* output, const KytyDllFlipInfo* info, bool tryOnly, KytyDllFlipRequest** request, const void** owner) {
+         return Guard([&] {
+             auto& ours = *reinterpret_cast<OutputHolder*>(output)->output;
+             auto reserved = tryOnly ? ours.TryReserve(ToOurs(*info)) : ours.Reserve(ToOurs(*info));
++            *owner = reserved ? reserved->Owner() : nullptr;
+             *request = reserved ? reinterpret_cast<KytyDllFlipRequest*>(new RequestHolder{std::move(reserved)}) : nullptr;
+         });
+     };
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyDll.h b/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyDll.h
+index ddbfadea941acfd2f11d343d6018dda7c7635930..3f78d7d5886f9422fc999cf4f6cfacfc92584f01 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyDll.h
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyDll.h
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_KYTYSHIM_INCLUDE_KYTYDLL_H
+ #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_KYTYSHIM_INCLUDE_KYTYDLL_H
+ 
+@@ -13,7 +14,7 @@
+ extern "C" {
+ #endif
+ 
+-#define KYTY_DLL_ABI_VERSION 4u
++#define KYTY_DLL_ABI_VERSION 6u
+ #define KYTY_DLL_CREATE_SYMBOL "KytyDllCreate"
+ #define KYTY_DLL_FILE_NAME L"kyty_gpu.prx"
+ 
+@@ -68,6 +69,8 @@ typedef struct KytyDllWindow {
+     KytyDllPresentationIdle* idle;
+     void (*pump_events)(void);
+     bool (*recent_flip)(void);
++    void (*before_show)(void* context);
++    bool drop;
+ } KytyDllWindow;
+ 
+ typedef struct KytyDllAwaitedWait {
+@@ -151,6 +154,8 @@ typedef struct KytyDllHost {
+     void (*kernel_resume_guest_clock)(void);
+     void (*run_report_set_gpu)(uint32_t vendor_id, const char* name, const char* driver, uint32_t api_version);
+     void (*run_report_frame_presented)(void);
++    void (*picture_done)(int64_t picture);
++    void (*screen_took)(int64_t time);
+ 
+     KytyDllStatus (*equeue_add_event)(int64_t eq, const KytyDllEqueueEvent* event, int* result);
+     KytyDllStatus (*equeue_delete_event)(int64_t eq, uintptr_t ident, int16_t filter, int* result);
+@@ -172,7 +177,7 @@ typedef struct KytyDllHost {
+     bool (*system_overlay_shown)(void);
+     bool (*system_overlay_layout)(uint32_t width, uint32_t height, KytyDllOverlayRect* bounds, int32_t* scale, KytyDllOverlayRect* rects, size_t capacity, size_t* count);
+ 
+-    KytyDllStatus (*video_reserve)(KytyDllVideoOutput* output, const KytyDllFlipInfo* info, bool try_only, KytyDllFlipRequest** request);
++    KytyDllStatus (*video_reserve)(KytyDllVideoOutput* output, const KytyDllFlipInfo* info, bool try_only, KytyDllFlipRequest** request, const void** owner);
+     KytyDllStatus (*video_wait_for_flip_room)(KytyDllVideoOutput* output);
+     KytyDllStatus (*video_capture_rendering_wait)(KytyDllVideoOutput* output, uint32_t index, KytyDllRenderingWait** wait);
+     void (*video_fail)(KytyDllVideoOutput* output, const char* message);
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+index 3e30f8630f50cc8b7a7c72c84432fb222620d28c..30b38e95bfffaea9b59d968e727da6bc9e76f758 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #include "common/assert.h"
+ #include "common/threads.h"
+ #include "graphics/guest_gpu/gpu_defs.h"
+@@ -63,6 +64,8 @@
+ #include <utility>
+ #include <vector>
+ 
++extern "C" void LibcPictureDone_nid_no_patch(std::int64_t picture) noexcept;
++
+ namespace KytyShim::Entry {
+ 
+ Libs::Graphics::RenderContext& Renderer();
+@@ -91,6 +94,7 @@ struct PendingFlip {
+ 
+ struct ReadyFlip {
+     std::weak_ptr<AgcDriver::IFlipRequest> request;
++    std::shared_ptr<AgcDriver::IFlipRequest> kept; // nobody else in this library holds the request until the window shows it
+     const void* owner = nullptr;
+     std::uint32_t handle = 0;
+     int index = 0;
+@@ -103,6 +107,7 @@ struct PresentationState {
+     std::unique_ptr<Libs::Graphics::WindowContext> window;
+     std::unique_ptr<Libs::VideoOut::VideoOutDriver> driver;
+     std::map<std::uint64_t, PendingFlip> flips;
++    std::map<std::uint64_t, std::int64_t> drawing; // the pictures of the main output that the graphics card is not done with
+     std::vector<ReadyFlip> ready;
+     std::uint64_t nextFlip = 1;
+     void* windowHandle = nullptr;
+@@ -377,23 +382,31 @@ std::uint64_t DropFlip(std::uint32_t handle, int index) {
+ 
+ std::optional<ReadyFlip> TakeReadyFlip(const void* context, Libs::Graphics::Presenter& presenter) {
+     std::optional<ReadyFlip> taken;
+-    std::vector<Libs::Graphics::Presenter::Frame*> abandoned;
++    std::vector<ReadyFlip> abandoned;
+     {
+         auto& state = State();
+         std::lock_guard lock(state.mutex);
++        const auto shown = std::ranges::find_if(state.ready, [context](const ReadyFlip& flip) { return flip.owner == context && !flip.request.expired(); });
++        if (shown != state.ready.end()) {
++            taken = std::move(*shown);
++            // The window shows its pictures in this order: what the same output had before this one is not shown any more
++            for (auto flip = state.ready.begin(); flip != shown; ++flip) {
++                if (flip->handle == taken->handle) flip->request.reset();
++            }
++            state.ready.erase(shown);
++        }
+         for (auto flip = state.ready.begin(); flip != state.ready.end();) {
+             if (flip->request.expired()) {
+-                if (flip->frame != nullptr) abandoned.push_back(flip->frame);
+-                flip = state.ready.erase(flip);
+-            } else if (!taken.has_value() && flip->owner == context) {
+-                taken = std::move(*flip);
++                abandoned.push_back(std::move(*flip));
+                 flip = state.ready.erase(flip);
+             } else {
+                 ++flip;
+             }
+         }
+     }
+-    for (auto* frame : abandoned) presenter.Discard(*frame);
++    for (const auto& flip : abandoned) {
++        if (flip.frame != nullptr) presenter.Discard(*flip.frame);
++    }
+     if (!taken.has_value()) {
+         static std::atomic<bool> told{false};
+         if (!told.exchange(true)) {
+@@ -418,6 +431,7 @@ void SubmitCpuFlip(Libs::Graphics::GuestGpu& gpu, const AgcDriver::FlipInfo& inf
+         std::lock_guard lock(state.mutex);
+         id = state.nextFlip++;
+         state.flips.emplace(id, std::move(pending));
++        if (info.handle == MainVideoOutHandle) state.drawing.emplace(id, info.argument);
+     }
+     gpu.SubmitFlipPreparation(id);
+ }
+@@ -509,6 +523,7 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
+         std::lock_guard lock(state.mutex);
+         request_id = state.nextFlip++;
+         state.flips.emplace(request_id, std::move(pending));
++        if (static_cast<std::uint32_t>(handle) == KytyShim::Present::MainVideoOutHandle) state.drawing.emplace(request_id, flip_arg);
+         return OK;
+     } catch (const ProcessShutdown&) {
+         request_id = KytyShim::Present::DropFlip(static_cast<std::uint32_t>(handle), index);
+@@ -554,7 +569,9 @@ void VideoOutDriver::CompleteFlip(uint64_t request_id) {
+                 return;
+             }
+             request = std::move(pending.request);
+-            state.ready.push_back({request, dynamic_cast<const void*>(request.get()), pending.handle, pending.index, std::move(pending.source), pending.frame});
++            // KYTY_PREPARED_PICTURE=0: the window never finds the prepared picture and copies it again, as before
++            static const bool prepared = [] { const char* text = std::getenv("KYTY_PREPARED_PICTURE"); return text == nullptr || std::strcmp(text, "0") != 0; }();
++            state.ready.push_back({request, prepared ? request : nullptr, prepared ? request->Owner() : dynamic_cast<const void*>(request.get()), pending.handle, pending.index, std::move(pending.source), pending.frame});
+             state.flips.erase(found);
+         }
+         request->GpuReady(std::make_shared<AgcDriver::FrameTiming>(request_id));
+@@ -564,6 +581,20 @@ void VideoOutDriver::CompleteFlip(uint64_t request_id) {
+     }
+ }
+ 
++// The flip above may be complete as soon as its commands are on the way; this one comes when the graphics card has carried them out
++void VideoOutDriver::CardDone(uint64_t request_id) {
++    std::int64_t picture = 0;
++    {
++        auto& state = KytyShim::Present::State();
++        std::lock_guard lock(state.mutex);
++        const auto found = state.drawing.find(request_id);
++        if (found == state.drawing.end()) return;
++        picture = found->second;
++        state.drawing.erase(found);
++    }
++    LibcPictureDone_nid_no_patch(picture);
++}
++
+ void VideoOutDriver::WaitForSubmitSlot(int handle) {
+     try {
+         const auto output = KytyShim::Entry::VideoOutput(static_cast<std::uint32_t>(handle));
+@@ -910,8 +941,15 @@ extern "C" void AgcDriverPresentBuffer_nid_postfix(const AgcDriver::Presentation
+     KytyShim::Present::UpdateDrawableSize(host, window.context, window.getDrawableSize);
+     auto& presenter = *host.presenter;
+     auto& renderer = *host.render_context;
++    presenter.BeforeShow(window.beforeShow, context, window.pumpEvents);
+     const auto overlayImage = KytyShim::Present::DescribeGuestImage(plane);
+     const auto flip = KytyShim::Present::TakeReadyFlip(context, presenter);
++    if (window.drop && flip.has_value() && flip->frame != nullptr) {
++        presenter.BeforeShow(nullptr, nullptr, nullptr);
++        presenter.Discard(*flip->frame);
++        gpuReady(context);
++        return;
++    }
+     if (flip.has_value() && flip->frame != nullptr && flip->source == buffer) {
+         const auto overlay = overlayImage.has_value() ? KytyShim::Present::PrepareGuestFrames(renderer, presenter, std::nullopt, overlayImage, window.pumpEvents) : nullptr;
+         KytyShim::Present::PresentLayers(presenter, *flip->frame, overlay != nullptr ? overlay->overlay : nullptr, true);
+@@ -933,6 +971,7 @@ extern "C" void AgcDriverPresentClear_nid_postfix(const AgcDriver::PresentationW
+     auto& host = KytyShim::Present::AttachedWindow(window);
+     KytyShim::Present::UpdateDrawableSize(host, window.context, window.getDrawableSize);
+     auto& presenter = *host.presenter;
++    presenter.BeforeShow(window.beforeShow, context, window.pumpEvents);
+     const auto overlayImage = KytyShim::Present::DescribeGuestImage(plane);
+     if (const auto flip = KytyShim::Present::TakeReadyFlip(context, presenter); flip.has_value() && flip->frame != nullptr) presenter.Discard(*flip->frame);
+     auto& blank = presenter.PrepareBlankFrame(window.width, window.height, opaque);
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index bc3facbcc832f5e656d32842ef5333548e03e6c2..409ad36d4c8b9506fea6f065cdf6bd96a50ecc0e 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -1,3 +1,5 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
++#include "prx/libc/include/StepPace.hpp"
+ #include "prx/libScePad/include/PadState.hpp"
+ #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
+ #include "prx/libScePad/include/PadHapticBuffer.hpp"
+@@ -202,6 +204,8 @@ namespace {
+     }
+ }
+ 
++namespace { bool PeekControls(PadControls* used, PadControls* newest); }
++
+ void Pad::Initialize() {
+     std::lock_guard lock(stateMutex);
+     if (failure) std::rethrow_exception(failure);
+@@ -223,6 +227,7 @@ void Pad::Initialize() {
+         slot.liveTriggerStatusValid = false;
+     }
+     initialized = true;
++    LibcSetInputPeek_nid_no_patch(&PeekControls);
+ }
+ 
+ bool Pad::IsInitialized() {
+@@ -465,6 +470,22 @@ std::uint64_t LatchExpiry(const PadSlot& slot) {
+ }
+ }
+ 
++namespace {
++PadControls usedControls{};
++void Use(const PadData& data) { usedControls = {data.buttons, {data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y}}; }
++
++// For the pictures between two steps: what the last step has read, and the newest state. Takes nothing away from the next read.
++bool PeekControls(PadControls* used, PadControls* newest) {
++    std::lock_guard lock(stateMutex);
++    auto& slot = slots[0];
++    if (failure || !initialized || WithdrawnPort(0, slot) || slot.state.intercepted) return false;
++    *used = usedControls;
++    newest->buttons = slot.state.buttons | slot.pressedSinceRead;
++    std::copy(slot.state.sticks.begin(), slot.state.sticks.end(), newest->sticks);
++    return true;
++}
++}
++
+ PadData Pad::ReadState(int port) {
+     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
+     std::lock_guard lock(stateMutex);
+@@ -484,6 +505,7 @@ PadData Pad::ReadState(int port) {
+     if (slot.lastReadAt != 0) slot.readInterval = now - slot.lastReadAt;
+     slot.lastReadAt = now;
+     if (port == 0 && !withdrawn) ApplyRecording(data, now);
++    if (port == 0) Use(data);
+     return data;
+ }
+ 
+@@ -504,7 +526,7 @@ int Pad::Read(PadData* data, int num, int port) {
+     }
+     if (slot.queue.empty()) {
+         data[0] = BuildData(slot, slot.state, now, now, injected, port);
+-        if (port == 0) ApplyRecording(data[0], now);
++        if (port == 0) { ApplyRecording(data[0], now); Use(data[0]); }
+         return 1;
+     }
+     int count = 0;
+@@ -515,6 +537,7 @@ int Pad::Read(PadData* data, int num, int port) {
+         if (port == 0) ApplyRecording(data[count - 1], now);
+         slot.queue.pop_front();
+     }
++    if (port == 0 && count != 0) Use(data[count - 1]);
+     return count;
+ }
+ 
+diff --git a/core/libs/prx/libSceVideoOut/include/VideoOutDriver.hpp b/core/libs/prx/libSceVideoOut/include/VideoOutDriver.hpp
+index f585328c555833a4b5093d1f85ca19c5d5bc2f1f..06784aa9917088b35bce4cd7b769dbd45a1a9a1f 100644
+--- a/core/libs/prx/libSceVideoOut/include/VideoOutDriver.hpp
++++ b/core/libs/prx/libSceVideoOut/include/VideoOutDriver.hpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
+ #define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
+ 
+@@ -154,6 +155,7 @@ struct VideoOutConfig {
+     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
+     int flipRate = 0;
+     uint64_t lastFlipVblank = 0;
++    std::int64_t lastTickTime = 0;
+     std::chrono::steady_clock::time_point lastTimingFlip{};
+     uint64_t outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
+     float gamma = 1.0f;
+@@ -202,6 +204,8 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
+     bool unregistered = false;
+     bool ready = false;
+     bool gpuComplete = false;
++    bool turnTaken = false;           // it had its tick
++    std::exception_ptr turnFailure;
+     bool terminal = false;
+ 
+     std::shared_ptr<AgcDriver::FrameTiming> timing;
+@@ -258,7 +262,7 @@ private:
+     bool close(int handle);
+     void presentLoop(std::stop_token token, std::promise<void>& started);
+     void vblankLoop(std::stop_token token, std::optional<std::uint32_t> hertz);
+-    void vblankEnd(bool standard, bool high);
++    void vblankEnd(bool standard, bool high, std::int64_t time);
+     void updateDisplayRefreshRate();
+     void processFlip(FlipRequest& req);
+     std::optional<AgcDriver::DisplayBuffer> overlayPlane();
+diff --git a/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp b/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+index 893e057133e60f249a0d2820bcfbec6d2a134333..de47bf1e41b57efd023428f1b3d920d97ed251dc 100644
+--- a/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
++++ b/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
+ #include "prx/libSceVideoOut/include/Telemetry.hpp"
+ #include "prx/libSceVideoOut/include/WindowTitleUpdate.hpp"
+@@ -85,6 +86,13 @@ private:
+ constexpr UINT_PTR DisplayWindowSubclassId = 0x41505335u;
+ #endif
+ 
++// ANYPS5_WINDOW_ASIDE=1, for test runs while somebody uses the PC: the window lies beside the screen, below all others, never gets the focus
++// and has no button in the taskbar
++bool Aside() {
++    static const bool aside = std::getenv("ANYPS5_WINDOW_ASIDE") != nullptr;
++    return aside;
++}
++
+ }
+ 
+ DisplayWindow::~DisplayWindow() {
+@@ -130,7 +138,7 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
+     }
+ #endif
+     const auto fullscreenFlag = fullscreenMode == HostFullscreenMode::Borderless ? static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP) : 0u;
+-    window = SDL_CreateWindow(title.value, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(initialSize.width), static_cast<int>(initialSize.height), SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | fullscreenFlag);
++    window = SDL_CreateWindow(title.value, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(initialSize.width), static_cast<int>(initialSize.height), (Aside() ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) | SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | fullscreenFlag);
+ #if defined(ANYPS5_STREAMLINE_PROBE)
+     if (streamlineLoader) SDL_Vulkan_UnloadLibrary();
+ #endif
+@@ -266,6 +274,11 @@ void DisplayWindow::installSubclass() {
+     require(info.subsystem == SDL_SYSWM_WINDOWS, "unsupported window subsystem");
+     const auto attached = SetWindowSubclass(info.info.win.window, reinterpret_cast<SUBCLASSPROC>(&DisplayWindow::windowProc), DisplayWindowSubclassId, reinterpret_cast<DWORD_PTR>(this));
+     require(attached != FALSE, "SetWindowSubclass failed");
++    if (Aside()) {
++        const auto handle = info.info.win.window;
++        SetWindowLongPtrW(handle, GWL_EXSTYLE, (GetWindowLongPtrW(handle, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW)) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
++        SetWindowPos(handle, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
++    }
+ #endif
+ }
+ 
+@@ -312,6 +325,19 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
+ std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::uintptr_t wParam, std::intptr_t lParam, std::uintptr_t subclassId, std::uintptr_t referenceData) {
+ #ifdef _WIN32
+     static_cast<void>(subclassId);
++    if (Aside()) {
++        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
++        if (message == WM_WINDOWPOSCHANGING) {
++            auto* place = reinterpret_cast<WINDOWPOS*>(lParam);
++            // Windows keeps no picture of a window that is not on the screen at all: for a screenshot, y = -31000 lets one column of pixels in
++            const bool column = (place->flags & SWP_NOMOVE) == 0 && place->y == -31000;
++            place->x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + (column ? -1 : 200);
++            place->y = 0;
++            place->hwndInsertAfter = HWND_BOTTOM;
++            place->flags = (place->flags & ~static_cast<UINT>(SWP_NOMOVE | SWP_NOZORDER)) | SWP_NOACTIVATE;
++            return 0;
++        }
++    }
+     if (message == WM_SIZING) {
+         reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+         return TRUE;
+diff --git a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index cd7cea49376c77638ed0812004dcaaa50071955a..a72896766c7dde93baddff21add6e8121a105938 100644
+--- a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -1,10 +1,13 @@
++// Changed on 2026-12-25: Source/anykyty-patches/0028-120-fps-extra-pictures.patch.
+ #include <bit>
+ #include <charconv>
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cstdio>
++#include <atomic>
+ #include <exception>
++#include <functional>
+ #include <memory>
+ #include <thread>
+ #include <limits>
+@@ -18,6 +21,7 @@
+ #include "SDL_syswm.h"
+ #endif
+ #include "prx/libc/include/HostThread.hpp"
++#include "prx/libc/include/StepPace.hpp"
+ #include "prx/libSceVideoOut/include/MainThread.hpp"
+ #include "prx/libSceVideoOut/include/PadInput.hpp"
+ #include "prx/libSceVideoOut/include/MouseInput.hpp"
+@@ -65,6 +69,44 @@ constexpr Uint32 HOST_VIDEO_SUBSYSTEMS = SDL_INIT_VIDEO;
+ constexpr Uint32 HOST_VIDEO_SUBSYSTEMS = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER;
+ #endif
+ 
++// The game asks for fresh controller data right before a step. Only the presenting thread reads controllers, so it is woken for it.
++std::atomic<bool> inputWanted{false};
++std::atomic<std::int64_t> inputReadAt{0};
++std::function<void()> readInput;
++std::shared_ptr<FlipQueue> inputQueue;
++std::shared_ptr<VideoOutConfig> waitingFlip; // the presenting thread waits for a tick with this one
++std::mutex waitingFlipMutex;
++
++std::int64_t SteadyNanos() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++void ReadInputIfWanted() {
++    if (!inputWanted.exchange(false)) return;
++    if (readInput) readInput();
++    inputReadAt.store(SteadyNanos());
++}
++
++std::int64_t RefreshInput(std::int64_t most) { // waits at most this long; 0 only asks
++    const auto asked = SteadyNanos();
++    inputWanted.store(true);
++    if (inputQueue) {
++        { std::lock_guard lock(inputQueue->mutex); }
++        inputQueue->changed.NotifyAll();
++    }
++    std::shared_ptr<VideoOutConfig> waiting;
++    {
++        std::lock_guard lock(waitingFlipMutex);
++        waiting = waitingFlip;
++    }
++    if (waiting) {
++        { std::lock_guard lock(waiting->mutex); }
++        waiting->vblankCond.notify_all();
++    }
++    while (inputReadAt.load() < asked && SteadyNanos() - asked < most) YieldProcessor();
++    return inputReadAt.load();
++}
++
+ void require(bool condition, const char* reason) {
+     if (!condition) throw std::runtime_error(std::string("VideoOut: ") + reason);
+ }
+@@ -351,6 +393,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
+         resolveFlipBuffer(*this, *cfg);
+         readiness.Mark("locks_validate");
+         queuedAt = AgcDriver::FrameTiming::Clock::now();
++        if (cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN) LibcPictureReady_nid_no_patch(flipArg);
+         queue->requests.push_back(shared_from_this());
+         ready = true;
+     }
+@@ -743,7 +786,7 @@ void VideoOutDriver::pollHostHdr() {
+     }
+ }
+ 
+-void VideoOutDriver::vblankEnd(bool standard, bool high) {
++void VideoOutDriver::vblankEnd(bool standard, bool high, std::int64_t time) {
+     std::lock_guard lock(mutex);
+     for (const auto& cfg : contexts) {
+         if (!cfg) continue;
+@@ -759,14 +802,46 @@ void VideoOutDriver::vblankEnd(bool standard, bool high) {
+         cfg->vblankStatus.processTime = sceKernelGetProcessTime();
+         cfg->vblankStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+         cfg->vblankStatus.reserved = sceKernelReadTsc();
++        if (cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN && !VideoOutVblank::ConfiguredUnpacedFlips()) {
++            if (cfg->lastTickTime != 0) LibcScreenTick_nid_no_patch(cfg->vblankStatus.count, time, time - cfg->lastTickTime);
++            cfg->lastTickTime = time;
++        }
+         triggerEvents(*cfg, VIDEO_OUT_EVENT_VBLANK, reinterpret_cast<void*>(cfg->vblankStatus.count));
+         cfg->vblankCond.notify_all();
+     }
+ }
+ 
++// Until the tick this picture is shown at
++void waitForTurn(FlipRequest& req, std::unique_lock<std::mutex>& lock) {
++    const auto interval = static_cast<uint64_t>(req.flipRate + 1);
++    require(req.cfg->lastFlipVblank <= std::numeric_limits<uint64_t>::max() - interval, "flip interval overflow");
++    const auto target = req.cfg->lastFlipVblank + interval * (req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN ? LibcPicturePlaces_nid_no_patch(req.flipArg) : 1);
++    if (!VideoOutVblank::ConfiguredUnpacedFlips()) {
++        const auto due = [&] { return req.cfg->vblankStatus.count >= target || req.cfg->failure || req.cfg->closing; };
++        { std::lock_guard waiting(waitingFlipMutex); waitingFlip = req.cfg; }
++        while (true) {
++            req.cfg->vblankCond.wait(lock, req.cfg->shutdownToken, [&] { return due() || inputWanted.load(); });
++            if (due() || req.cfg->shutdownToken.stop_requested()) break;
++            lock.unlock();
++            ReadInputIfWanted();
++            lock.lock();
++        }
++        { std::lock_guard waiting(waitingFlipMutex); waitingFlip.reset(); }
++    }
++    req.turnTaken = true;
++    if (req.cfg->failure || req.cfg->Closed()) return;
++    req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
++    if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN) LibcPictureTaken_nid_no_patch(req.flipArg, req.cfg->lastFlipVblank, static_cast<std::uint32_t>(interval));
++}
++
+ void VideoOutDriver::processFlip(FlipRequest& req) {
++    bool dropped = false;
+     AgcDriver::PerformanceContext timingContext(req.timing.get());
+     AgcDriver::PerformanceTimer timing("VideoOut.Flip");
++    // The picture is copied to the window as soon as it is finished and only shown at its tick. A copy that starts at the tick
++    // waits for the next picture's drawing. ANYPS5_EARLY_COPY=0: wait first, then copy, as before.
++    static const bool earlyCopy = [] { const char* text = std::getenv("ANYPS5_EARLY_COPY"); return text == nullptr || std::strcmp(text, "0") != 0; }();
++    const bool early = earlyCopy && req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN && !VideoOutVblank::ConfiguredUnpacedFlips();
+     {
+         std::unique_lock lock(req.cfg->mutex);
+         timing.Mark("config_mutex_wait");
+@@ -781,18 +856,16 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+             std::fprintf(stderr, "[videoout] display no longer supports 119.88 Hz; fell back to 59.94 Hz\n");
+         }
+         require(req.ready && !req.terminal && req.generation == req.cfg->generation, "stale or incomplete flip request");
+-        const auto interval = static_cast<uint64_t>(req.flipRate + 1);
+-        require(req.cfg->lastFlipVblank <= std::numeric_limits<uint64_t>::max() - interval, "flip interval overflow");
+-        const auto target = req.cfg->lastFlipVblank + interval;
+         timing.Mark("validate");
+-        if (!VideoOutVblank::ConfiguredUnpacedFlips()) req.cfg->vblankCond.wait(lock, req.cfg->shutdownToken, [&] { return req.cfg->vblankStatus.count >= target || req.cfg->failure || req.cfg->closing; });
+-        timing.Mark("vblank_wait");
+-        req.cfg->CheckAlive();
+-        if (req.cfg->Closed()) {
+-            req.ReleaseLocked();
+-            return;
++        if (!early) {
++            waitForTurn(req, lock);
++            timing.Mark("vblank_wait");
++            req.cfg->CheckAlive();
++            if (req.cfg->Closed()) {
++                req.ReleaseLocked();
++                return;
++            }
+         }
+-        req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
+     }
+     require(req.width != 0 && req.height != 0 && req.width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) && req.height <= static_cast<uint32_t>(std::numeric_limits<int>::max()), "invalid window dimensions");
+     if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY) {
+@@ -803,7 +876,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+             req.gpuComplete = true;
+         }
+     } else {
+-        if (!paceFlip(req)) {
++        if (!early && !paceFlip(req)) {
+             std::lock_guard lock(req.cfg->mutex);
+             req.cfg->CheckAlive();
+             if (req.cfg->Closed()) {
+@@ -814,7 +887,20 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+         timing.Mark("frame_limit");
+         OnMainThread([&] { window.Ensure(req.width, req.height); });
+         const auto extensions = windowExtensions(window.Handle());
+-        const AgcDriver::PresentationWindow target{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing, nullptr, [] { OnMainThread([] { SDL_PumpEvents(); }); }};
++        // An extra picture that comes too late for its place is taken from the queue without being shown
++        const bool drop = early && req.index >= 0 && !req.unregistered && LibcPictureTooLate_nid_no_patch(req.flipArg);
++        const AgcDriver::PresentationWindow target{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing, nullptr, [] { OnMainThread([] { SDL_PumpEvents(); }); }, nullptr, nullptr, early ? +[](void* context) {
++            auto& request = *static_cast<FlipRequest*>(context);
++            try {
++                {
++                    std::unique_lock lock(request.cfg->mutex);
++                    waitForTurn(request, lock);
++                }
++                paceFlip(request);
++            } catch (...) {
++                request.turnFailure = std::current_exception();
++            }
++        } : nullptr, drop};
+         timing.Mark("window_prepare");
+         const auto gpuReady = [](void* context) {
+             auto& request = *static_cast<FlipRequest*>(context);
+@@ -833,6 +919,12 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);
+         }
+         timing.Mark("present");
++        if (req.turnFailure) std::rethrow_exception(req.turnFailure);
++        if (drop) req.turnTaken = dropped = true;
++        if (!req.turnTaken) { // nothing could be shown, the window is hidden for example
++            std::unique_lock lock(req.cfg->mutex);
++            waitForTurn(req, lock);
++        }
+         OnMainThread([&] { window.UpdateTitle(); });
+         timing.Mark("window_title");
+     }
+@@ -873,7 +965,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
+     timing.Mark("notify_game");
+     const bool mainOutput = req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN;
+     lock.unlock();
+-    if (mainOutput) {
++    if (mainOutput && !dropped) {
+         if (auto* telemetry = VideoOutTelemetry::Instance()) {
+             telemetry->EmitCompletedFlip(req.generation, sequence, processTimeUs);
+         }
+@@ -956,11 +1048,15 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
+             imeTextInput->SetClipboardProvider(&readHostClipboard);
+             ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
+         });
++        readInput = [&] { padInput->Update(window); };
++        inputQueue = flipQueue;
++        LibcSetInputRefresh_nid_no_patch(&RefreshInput);
++        struct InputRefresh { ~InputRefresh() { LibcSetInputRefresh_nid_no_patch(nullptr); } } inputRefresh;
+         bool windowCloseSeen = false;
+         while (!token.stop_requested()) {
+             {
+                 std::unique_lock lock(flipQueue->mutex);
+-                flipQueue->changed.WaitUntil(lock, TimedWait::DeadlineNanos(PRESENT_POLL_MICROS), [&] { return token.stop_requested() || flipQueue->failure || !flipQueue->requests.empty(); });
++                flipQueue->changed.WaitUntil(lock, TimedWait::DeadlineNanos(PRESENT_POLL_MICROS), [&] { return token.stop_requested() || flipQueue->failure || !flipQueue->requests.empty() || inputWanted.load(); });
+                 if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
+                 if (token.stop_requested()) break;
+             }
+@@ -996,7 +1092,9 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
+                         dialogInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
+                     }
+                 }
++                inputWanted.store(false);
+                 padInput->Update(window);
++                inputReadAt.store(SteadyNanos());
+                 updateDisplayRefreshRate();
+                 return false;
+             });
+@@ -1126,7 +1224,7 @@ void VideoOutDriver::vblankLoop(std::stop_token token, std::optional<std::uint32
+                 if (token.stop_requested() || flipQueue->failure) return;
+             }
+             const auto due = schedule.Advance();
+-            vblankEnd(due.standard, due.high);
++            vblankEnd(due.standard, due.high, std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count());
+         }
+     } catch (const std::exception& error) {
+         std::fprintf(stderr, "[videoout] vblank failed: %s\n", error.what());
+diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
+index 54e691bbc3cd078d09a1da0c41a572e377b8fc2c..b4e41968a5e49ea50d902b2839e3ddc296f734bd 100644
+--- a/core/libs/prx/libc/CMakeLists.txt
++++ b/core/libs/prx/libc/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-# Changed on 2026-12-24: Source/anykyty-patches/0024-playroom-game-code.patch.
++# Changed on 2026-12-24: Source/anykyty-patches/0024-playroom-game-code.patch,
++# 0028-120-fps-extra-pictures.patch (2026-12-25).
+ if(BUILD_TESTING)
+     add_test_executable(guest_owned_memory_tests ${LIBS_INCLUDE_DIR}/tests/GuestOwnedMemory.cpp)
+     target_include_directories(guest_owned_memory_tests PRIVATE ${LIBS_INCLUDE_DIR})
+@@ -230,6 +231,9 @@ target_sources(libc PRIVATE
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/PairSearch.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/DrawLists.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/FrameStep.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/ExtraPicture.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/StepPace.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/PictureSteps.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/Reciprocals.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/GuestWriteWatch.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/src/Interfaces.cpp
+@@ -368,7 +372,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+ endif()
+ 
+ if(WIN32)
+-    target_link_libraries(libc PRIVATE shell32)
++    target_link_libraries(libc PRIVATE shell32 synchronization)
+ endif()
+ 
+ if(BUILD_TESTING)
+diff --git a/core/libs/prx/libc/include/ExtraPicture.hpp b/core/libs/prx/libc/include/ExtraPicture.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..86d4bad3c88fbce91ac3269bb689af72e9336d13
+--- /dev/null
++++ b/core/libs/prx/libc/include/ExtraPicture.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++#include <cstdint>
++
++// Pictures between two steps of the game: the state of the last step is drawn a second time with the camera, Astro and everything else moved
++// ahead to the moment the picture is shown. The game's own state is put back before its next step.
++namespace ExtraPicture {
++    bool Install(std::uint8_t* image);
++    // On the game's main thread after its frame: waits for the drawing, draws the extra picture and puts everything back.
++    // ahead: how much of a step the picture is after the last one (below 0: as set), seconds: how much time the renderer lets pass in it
++    void Draw(void* app, float ahead = -1, double seconds = 1.0 / 120);
++    void PictureTime(double seconds); // how far the normal picture moves the effects on
++    // The next step's picture is followed by an extra one that is copied right after it, before drawing starts; true: that is possible
++    bool Follow(float ahead = -1, double seconds = 1.0 / 120);
++    bool Followed(); // whether the one asked for last was copied: it is left out when the step took too long
++    void LeaveOut(); // the next step is calculated, but neither copied nor drawn: a computer that is too slow for 60 pictures a second keeps the game's speed
++    int World();     // steps since the world has its camera; below 0: there cannot be any extra pictures
++    // What the extra pictures since the last call were like: compared with the game's state before, and with where the next step brought Astro and
++    // the camera, in metres
++    struct Report { int compared, changed, astros, cameras, astroFar, cuts; float astroMost, cameraMost; double astroOff, cameraOff; float place[3]; };
++    Report Take();
++}
+diff --git a/core/libs/prx/libc/include/PictureSteps.hpp b/core/libs/prx/libc/include/PictureSteps.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..57e0e3b93809d995b8e730dd0c2732a92f670ecb
+--- /dev/null
++++ b/core/libs/prx/libc/include/PictureSteps.hpp
+@@ -0,0 +1,6 @@
++#pragma once
++
++#ifdef _WIN32
++// 120 pictures a second from 60 steps of the game (ANYPS5_EXTRA_PICTURES=1). Call it before the game starts.
++void StartPictureSteps_nid_no_patch();
++#endif
+diff --git a/core/libs/prx/libc/include/StepPace.hpp b/core/libs/prx/libc/include/StepPace.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbb25d03f47f3186406c167ba57add5c49097c25
+--- /dev/null
++++ b/core/libs/prx/libc/include/StepPace.hpp
+@@ -0,0 +1,43 @@
++#pragma once
++#include <cstdint>
++
++// Starts each step of the game as late as its picture allows: at the moment the picture is due on the screen, less the time the
++// last pictures needed from the start of their step until the graphics card had finished them. Without this, pictures that are
++// finished too early wait in line, and the player's input with them. When time is short nothing waits and steps overlap as before.
++// ANYPS5_STEP_PACE=0 turns it off, ANYPS5_STEP_PACE_RESERVE=MICROSECONDS changes the reserve.
++struct PadControls { std::uint32_t buttons; std::uint8_t sticks[4]; }; // left x, y, right x, y: 0..255
++namespace StepPace {
++    bool On();
++    // On the game's main thread; picture: the number the step's normal picture gets; slots: how many pictures long the step is on the screen,
++    // also when no extra picture fills the second one (loading, menus, cuts): the game's speed must not depend on it
++    // behind: an extra picture is copied right after the normal one; none: the step is not drawn at all
++    void BeforeStep(std::int64_t picture, int slots = 1, bool behind = false, bool none = false);
++    // The extra picture after a step can also start as late as it may, with newer input, when the main thread has nothing else to do until then
++    // and the normal picture is drawn by then. ANYPS5_EXTRA_LATE=0 turns that off.
++    bool ExtraCanWait();
++    bool BeforeExtra(std::int64_t picture); // waits; picture: the number the extra picture gets; false: it would come too late, there is none
++    // How many pictures this step gets: 2, or 1 when the computer has no time for 120 pictures a second, or 0 when it has none for 60: the game
++    // keeps its speed, because every step is still calculated. Asked once for each step.
++    int Pictures();
++    // Asked when the normal picture is copied: whether the one behind it can still be in time
++    bool ExtraInTime();
++    // What the last steps looked like, for the log
++    struct Notes { int steps, late, veryLate, pictures, waiting, skipped, dropped, limited, shortened; double waited, needed, least, most, inputAge, apart, share; double stage[7]; }; // stage: calculated, copied, extra one copied, drawn, extra one drawn, finished, extra one finished: ms after the step's start
++    Notes Take();
++    // For measuring: the running step has reached this point: 0 calculated, 1 normal picture copied, 2 extra one copied, 3 normal one drawn, 4 extra one drawn
++    void Mark(int point);
++    // What the game's last step has read from the first controller and what the player does right now. Nothing changes: the next step reads as if this had not been asked.
++    // fresh: the controllers are read anew if the last time is a while ago.
++    bool Controls(PadControls& used, PadControls& newest, bool fresh);
++}
++
++// From the picture output, times in ns of the steady clock
++extern "C" void LibcScreenTick_nid_no_patch(std::uint64_t tick, std::int64_t time, std::int64_t length) noexcept;
++extern "C" void LibcPictureDone_nid_no_patch(std::int64_t picture) noexcept;                                     // the graphics card has carried out all of its commands
++extern "C" void LibcPictureReady_nid_no_patch(std::int64_t picture) noexcept;                                    // it can go to the screen: its commands are on their way to the graphics card
++extern "C" std::uint32_t LibcPicturePlaces_nid_no_patch(std::int64_t picture) noexcept; // so many pictures' time after the last one it belongs on the screen
++extern "C" void LibcScreenTook_nid_no_patch(std::int64_t time) noexcept; // so long the window's side was busy with a picture, without the wait for its moment
++extern "C" bool LibcPictureTooLate_nid_no_patch(std::int64_t picture) noexcept; // an extra picture that nobody should see any more
++extern "C" void LibcPictureTaken_nid_no_patch(std::int64_t picture, std::uint64_t tick, std::uint32_t every) noexcept; // it goes to the screen now
++extern "C" void LibcSetInputPeek_nid_no_patch(bool (*peek)(PadControls* used, PadControls* newest)) noexcept;       // from the controller library
++extern "C" void LibcSetInputRefresh_nid_no_patch(std::int64_t (*refresh)(std::int64_t most)) noexcept;              // reads the controllers now, waits for it at most this long; returns when they were read
+diff --git a/core/libs/prx/libc/src/ExtraPicture.cpp b/core/libs/prx/libc/src/ExtraPicture.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..919822a7fc5ed0c55b4420febe3ce97f12645f11
+--- /dev/null
++++ b/core/libs/prx/libc/src/ExtraPicture.cpp
+@@ -0,0 +1,1485 @@
++#if defined(_WIN32)
++#include "prx/libc/include/ExtraPicture.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/StepPace.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++#include <map>
++#include <windows.h>
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <immintrin.h>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++// Between the game and StepReady: when that returns true, the game goes on behind the calls that copy the step for the renderer
++extern "C" {
++bool APS5_VABI ExtraPictureStep(void* scope) asm("ExtraPictureStep");
++void ExtraPictureStepCall() asm("ExtraPictureStepCall");
++extern void* extraPictureBehindCopy asm("extraPictureBehindCopy");
++}
++void* extraPictureBehindCopy = nullptr;
++__attribute__((naked)) void ExtraPictureStepCall() {
++    asm("subq $8, %rsp\n\tcall ExtraPictureStep\n\taddq $8, %rsp\n\ttestb %al, %al\n\tjne 1f\n\tret\n1:\taddq $8, %rsp\n\tjmp *extraPictureBehindCopy(%rip)");
++}
++
++namespace ExtraPicture {
++bool extraNow = false;
++bool copying = false;
++namespace {
++std::uint8_t* image = nullptr;
++template <typename T = std::uint64_t> T& At(void* base, std::ptrdiff_t offset) { return *reinterpret_cast<T*>(static_cast<std::uint8_t*>(base) + offset); }
++template <typename R = void, typename... A> R Game(std::uint32_t rva, A... a) { return reinterpret_cast<R (APS5_VABI*)(A...)>(image + rva)(a...); }
++double Now() {
++    static const double rate = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / static_cast<double>(f.QuadPart); }();
++    LARGE_INTEGER t;
++    QueryPerformanceCounter(&t);
++    return static_cast<double>(t.QuadPart) * rate;
++}
++
++std::uint8_t* App() { return At<std::uint8_t*>(image, 0x42ea3f0); }
++struct Matrix { float m[4][4]; };
++struct Rigid { float r[3][3]; float p[3]; };
++Rigid Inverse(const Matrix& v) { // of a matrix that only turns and moves
++    Rigid w{};
++    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) w.r[i][j] = v.m[j][i];
++    for (int j = 0; j < 3; ++j) w.p[j] = -(v.m[3][0] * w.r[0][j] + v.m[3][1] * w.r[1][j] + v.m[3][2] * w.r[2][j]);
++    return w;
++}
++void PutInverse(Matrix& v, const Rigid& w) {
++    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) v.m[i][j] = w.r[j][i];
++    for (int j = 0; j < 3; ++j) v.m[3][j] = -(w.p[0] * v.m[0][j] + w.p[1] * v.m[1][j] + w.p[2] * v.m[2][j]);
++}
++// The turn from a to b as axis times angle; the axis is one of the world.
++void Turn(const Rigid& a, const Rigid& b, float (&turn)[3]) {
++    float d[3][3];
++    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) d[i][j] = a.r[0][i] * b.r[0][j] + a.r[1][i] * b.r[1][j] + a.r[2][i] * b.r[2][j];
++    const float s[3] = {(d[1][2] - d[2][1]) / 2, (d[2][0] - d[0][2]) / 2, (d[0][1] - d[1][0]) / 2};
++    const auto sine = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
++    const auto angle = std::atan2(sine, (d[0][0] + d[1][1] + d[2][2] - 1) / 2);
++    for (int i = 0; i < 3; ++i) turn[i] = sine > 1e-7f ? s[i] / sine * angle : 0.0f;
++}
++void TurnBy(Rigid& w, const float (&turn)[3], float part) {
++    const auto full = std::sqrt(turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2]);
++    if (full < 1e-7f) return;
++    const float x = turn[0] / full, y = turn[1] / full, z = turn[2] / full, c = std::cos(full * part), s = std::sin(full * part), k = 1 - c;
++    const float d[3][3] = {{c + x * x * k, x * y * k + z * s, x * z * k - y * s}, {x * y * k - z * s, c + y * y * k, y * z * k + x * s}, {x * z * k + y * s, y * z * k - x * s, c + z * z * k}};
++    float r[3][3];
++    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) r[i][j] = w.r[i][0] * d[0][j] + w.r[i][1] * d[1][j] + w.r[i][2] * d[2][j];
++    std::memcpy(w.r, r, sizeof(r));
++}
++
++// What the renderer knows. An object: +0x28 its pose, +0xf0 its place in the world, +0x1b4 shown. A pose: +0x00 model, +0x08 bones
++// in the world, +0x10 the same of the last picture (for the motion data), +0x110 place in the world, +0x1f8 has changed.
++bool Setting(const char* name) { const char* v = std::getenv(name); return v == nullptr || v[0] != '0'; }
++std::uint8_t* Engine() { return At<std::uint8_t*>(image, 0x43f2918); }
++std::uint8_t* MainScene() {
++    auto* e = Engine();
++    if (e == nullptr) return nullptr;
++    for (auto** s = At<std::uint8_t**>(e, 0x2660f8); s != At<std::uint8_t**>(e, 0x266100); ++s) if (*s != nullptr && (*s)[0x928] != 0 && At<int>(*s, 0x920) == 0) return *s;
++    return nullptr;
++}
++// The list of a scene's objects (+0x68 to +0x70) moves to new memory when it grows, and loading threads add to it at any time: whoever walks
++// it needs the scene's own lock, like the game. What is taken off the list stays in memory until a normal picture has been copied.
++class SceneLock {
++public:
++    explicit SceneLock(std::uint8_t* of) : scene(depth++ == 0 ? of : nullptr) { Use(0x1b4cb90); }
++    ~SceneLock() { Use(0x1b4ce40); --depth; }
++    SceneLock(const SceneLock&) = delete;
++    SceneLock& operator=(const SceneLock&) = delete;
++private:
++    void Use(std::uint64_t what) {
++        std::uint64_t result = 0;
++        if (scene != nullptr) Game(static_cast<std::uint32_t>(what), static_cast<void*>(&result), static_cast<void*>(scene + 0x8e0));
++    }
++    std::uint8_t* scene;
++    static thread_local int depth;
++};
++thread_local int SceneLock::depth = 0;
++std::uint8_t* Camera(std::uint8_t* scene) {
++    auto** first = At<std::uint8_t**>(scene, 0x40);
++    return first != At<std::uint8_t**>(scene, 0x48) ? *first : nullptr;
++}
++const char* Name(std::uint8_t* object) {
++    auto* pose = At<std::uint8_t*>(object, 0x28);
++    auto* model = pose != nullptr ? At<std::uint8_t*>(pose, 0) : nullptr;
++    const auto* name = model != nullptr ? At<const char*>(model, 0x10) : nullptr;
++    return name != nullptr ? name : "";
++}
++
++// An object can be gone after any step, and its memory in use for something else.
++struct Object { std::uint8_t *at, *pose, *model; };
++Object Describe(std::uint8_t* object) {
++    auto* pose = At<std::uint8_t*>(object, 0x28);
++    return {object, pose, pose != nullptr ? At<std::uint8_t*>(pose, 0) : nullptr};
++}
++bool Alive(std::uint8_t* scene, const Object& o) {
++    const SceneLock lock(scene);
++    auto** first = At<std::uint8_t**>(scene, 0x68);
++    auto** last = At<std::uint8_t**>(scene, 0x70);
++    if (std::find(first, last, o.at) == last) return false;
++    const auto now = Describe(o.at);
++    return now.pose == o.pose && now.model == o.model;
++}
++
++struct Moved {
++    std::uint8_t* object;
++    Object is;
++    Matrix place, posePlace;           // as the step left them
++    float bounds[8], poseBounds[8];
++    std::uint8_t flags[8], poseFlags[16];
++    std::vector<Matrix> bones, before; // as the step left them
++    std::vector<Matrix> drawn;         // as the extra picture showed them
++    std::uint8_t changed = 0;
++    bool handed = false;               // the next picture's motion data starts from "drawn"
++};
++std::vector<Moved> moved;
++std::size_t movedCount = 0;
++bool showed = false; // the last picture was an extra one
++
++std::vector<Object> astro; // the objects of Astro: his body, clothes, what he carries
++float astroNow[3]{}, astroBefore[3]{};
++bool astroKnown = false;
++std::atomic<int> worldSteps = 0;
++std::uint8_t* cameraObject = nullptr;
++Rigid cameraNow{}, cameraBefore{};
++int cameraSteps = 0; // since the last cut
++double rendererStep = 1.0 / 60;
++
++std::uint8_t* bonesOf(std::uint8_t* pose, int which) { return At<std::uint8_t*>(pose, which); }
++std::size_t BoneCount(std::uint8_t* pose) { return At<std::uint16_t>(At<std::uint8_t*>(pose, 0), 0x1c); }
++
++void FindAstro(std::uint8_t* scene) {
++    const SceneLock lock(scene);
++    astro.clear();
++    auto** first = At<std::uint8_t**>(scene, 0x68);
++    auto** last = At<std::uint8_t**>(scene, 0x70);
++    std::uint8_t* body = nullptr;
++    for (auto** o = first + 1; o < last; ++o) if (*o != nullptr && (*o)[0x1b4] == 0xff && std::strcmp(Name(*o), "pri_hero_high") == 0) { body = *o; break; }
++    if (body == nullptr) return;
++    const auto* p = &At<float>(body, 0x120);
++    astro.push_back(Describe(body));
++    for (auto** o = first + 1; o < last; ++o) {
++        if (*o == nullptr || *o == body || At<std::uint8_t*>(*o, 0x28) == nullptr) continue;
++        const auto* q = &At<float>(*o, 0x120);
++        if (std::abs(q[0] - p[0]) < 0.004f && std::abs(q[1] - p[1]) < 0.004f && std::abs(q[2] - p[2]) < 0.004f) astro.push_back(Describe(*o));
++    }
++}
++
++// The game's object that controls Astro: +0xa50 the stick (x, y, how far) as the game uses it, +0xa5d buttons, +0xa70 right, +0xa80 up, +0xa90 ahead
++// as the camera sees them, +0x1030 his place, +0x1090 the speed he gives himself.
++std::uint8_t* hero = nullptr;
++float heroSpeed[4]{}; // before falling is added
++void APS5_VABI HeroMoves(std::uint8_t* who, float seconds) {
++    if (astroKnown) { // there can be more than one of them
++        const auto* p = &At<float>(who, 0x1030);
++        if (std::abs(p[0] - astroNow[0]) + std::abs(p[1] - astroNow[1]) + std::abs(p[2] - astroNow[2]) < 0.1f) { hero = who; std::memcpy(heroSpeed, who + 0x1090, 16); }
++    }
++    Game(0xed1f90, who, seconds);
++}
++
++// What the next step will do with the controls as they are now. The game's own rules, found in its code and checked against every step: a rule
++// counts only while the last steps have followed it, so other vehicles, ice, cutscenes or a fixed camera switch it off by themselves.
++//   Camera: each step keeps 0.86 of its turning speed and adds 0.14 of what the right stick asks for.
++//   Astro on the ground: his own speed is the left stick times a constant, at once; from rest it starts one step later. A jump gives a fixed speed.
++// ANYPS5_EXTRA_INPUT=0: the extra picture knows only the controls of the last step.
++struct Stick { float x, y; };
++Stick FirstCurve(const std::uint8_t* of) { // as the game's pad object has it
++    const float x = (of[0] - 127.5f) / 127.5f, y = -(of[1] - 127.5f) / 127.5f, k = std::max((std::sqrt(x * x + y * y) - 0.1f) / 0.9f, 0.0f);
++    return {std::clamp(x * k, -1.0f, 1.0f), std::clamp(y * k, -1.0f, 1.0f)};
++}
++bool WalkCurve(std::uint8_t* who, const std::uint8_t* of, Stick& to) { // as Astro's object has it
++    auto* settings = At<std::uint8_t*>(image, 0x42c8658);
++    if (settings == nullptr) return false;
++    const auto value = [&](int at) { const auto* v = At<std::uint8_t*>(settings, at); return v != nullptr ? *reinterpret_cast<const float*>(v + 0x90) : 0.0f; };
++    const float least = value(0xe0), most = value(At<std::uint32_t>(who, 0x1020) != 0 ? 0x100 : 0xf0);
++    if (!(most > least)) return false;
++    const auto one = [&](float v) { return std::copysign(std::clamp((std::abs(v) - least) / (most - least), 0.0f, 1.0f), v); };
++    const float x = (of[0] - 127.5f) / 127.5f, y = -(of[1] - 127.5f) / 127.5f, k = std::max((std::sqrt(x * x + y * y) - 0.1f) / 0.9f, 0.0f);
++    to = {one(x * k), one(y * k)};
++    if (const auto l = std::sqrt(to.x * to.x + to.y * to.y); l > 1) { to.x /= l; to.y /= l; }
++    return true;
++}
++// Astro must not show up inside floors and walls. The game's own sphere cast tells what is in his way; it only reads the physics' world.
++// Sizes, layers and the way back before the cast are those of his own collision check (0xee0ff0 walls, 0xedb440 floor), which knows more
++// exceptions: a body that he goes through in the next steps more often than not is ignored from then on. ANYPS5_EXTRA_STOP=0 turns it off.
++struct Obstacles {
++    struct alignas(16) Cast { float from[4], to[4], radius; std::uint32_t layer, mask, none; };
++    struct alignas(16) Hit { std::uint8_t is, none[15]; float point[4], normal[4]; std::uint32_t body; float part; std::uint32_t more[14]; };
++    struct Stopped { bool is = false; float normal[3]{}, allowed = 0; std::uint32_t body = 0; } last{};
++    struct Body { std::uint32_t id, right, wrong; };
++    std::array<Body, 64> bodies{};
++    Body& Of(std::uint32_t id) {
++        for (auto& b : bodies) if (b.id == id && b.right + b.wrong != 0) return b;
++        auto& b = bodies[known++ % bodies.size()];
++        return b = {id, 0, 0};
++    }
++    bool Harmless(std::uint32_t id) const { return std::any_of(bodies.begin(), bodies.end(), [&](const Body& b) { return b.id == id && b.wrong > 1 && b.wrong > b.right; }); }
++    std::uint32_t known = 0;
++    static bool On() { static const bool on = Setting("ANYPS5_EXTRA_STOP"); return on; }
++    static float Size(std::uint64_t settings, int at, float otherwise) {
++        auto* all = At<std::uint8_t*>(image, settings);
++        auto* v = all != nullptr ? At<std::uint8_t*>(all, at) : nullptr;
++        return v != nullptr ? At<float>(v, 0x90) : otherwise;
++    }
++    bool Throw(const float (&from)[3], const float (&to)[3], float radius, Hit& hit) {
++        auto* owner = At<std::uint8_t*>(hero, 0x100);
++        auto* scene = owner != nullptr ? At<std::uint8_t*>(owner, 0) : nullptr;
++        auto* world = scene != nullptr ? At<std::uint8_t*>(scene, 0x5f0) : nullptr;
++        if (world == nullptr) return false;
++        const auto layer = 0x20u << (At<std::uint32_t>(hero, 0x930) & 3);
++        Cast cast{{from[0], from[1], from[2], 0}, {to[0], to[1], to[2], 0}, radius, layer, 0x10240au, 0};
++        cast.mask |= (0x1e0u & ~layer) | (At<std::uint32_t>(hero, 0xb38) != 2 ? 0x10000u : 0);
++        hit = {};
++        Game(0x19236e0, &hit, world, &cast);
++        return hit.is != 0 && !Harmless(hit.body);
++    }
++    void Limit(float (&way)[3], bool stands, float part) {
++        Find(way, stands);
++    }
++    void Find(float (&way)[3], bool stands) {
++        last = {};
++        if (!On() || hero == nullptr) return;
++        const float radius = Size(0x42c8730, 0x1d0, 0.1f), back = Size(0x42c8730, 0x1e0, 0.02f);
++        const auto* place = &At<float>(hero, 0x1030);
++        const float first[3] = {way[0], way[1], way[2]};
++        Hit hit;
++        if (const float up = !stands && way[1] > 0 ? way[1] : 0, length = std::sqrt(way[0] * way[0] + up * up + way[2] * way[2]); length > 1e-4f) {
++            const float d[3] = {way[0] / length, up / length, way[2] / length}, high = place[1] + radius + 0.03f;
++            const float from[3] = {place[0] - d[0] * back, high - d[1] * back, place[2] - d[2] * back}, to[3] = {place[0] + way[0], high + up, place[2] + way[2]};
++            if (Throw(from, to, radius, hit) && hit.part > 1e-4f && hit.normal[1] < 0.5f) {
++                float n[3] = {hit.normal[0], stands ? 0 : hit.normal[1], hit.normal[2]};
++                const float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
++                for (auto& v : n) v /= std::max(l, 1e-3f);
++                const float into = -(d[0] * n[0] + d[1] * n[1] + d[2] * n[2]);
++                if (l > 0.3f && into > 0) { // slides along it
++                    const float allowed = std::max(hit.part * (length + back) - back, 0.0f) * into, over = length * into - allowed;
++                    if (over > 1e-5f) {
++                        for (int i = 0; i < 3; ++i) way[i] += n[i] * over;
++                        last = {true, {n[0], n[1], n[2]}, allowed, hit.body};
++                    }
++                }
++            }
++        }
++        if (stands || way[1] >= 0) return;
++        const float small = Size(0x42c8910, 0x160, 0.01f), above = Size(0x42c8910, 0x140, 0.1f);
++        const float from[3] = {place[0], place[1] + above, place[2]}, to[3] = {place[0] + way[0], place[1] + way[1], place[2] + way[2]};
++        if (Throw(from, to, small, hit) && hit.normal[1] > 0.5f && hit.point[1] > place[1] + way[1]) {
++            const float allowed = std::clamp(hit.point[1] - place[1], way[1], 0.0f);
++            if (allowed - way[1] < 1e-5f) return;
++            way[1] = allowed;
++            if (!last.is) last = {true, {0, 1, 0}, -allowed, hit.body};
++        }
++    }
++    bool Wall(const float x, const float z) { // is one in this direction, nearer than this?
++        const auto length = std::sqrt(x * x + z * z);
++        if (hero == nullptr || length < 1e-4f) return false;
++        const float radius = Size(0x42c8730, 0x1d0, 0.1f), back = Size(0x42c8730, 0x1e0, 0.02f);
++        const auto* place = &At<float>(hero, 0x1030);
++        const float high = place[1] + radius + 0.03f, from[3] = {place[0] - x / length * back, high, place[2] - z / length * back}, to[3] = {place[0] + x, high, place[2] + z};
++        Hit hit;
++        return Throw(from, to, radius, hit) && hit.normal[1] < 0.5f;
++    }
++    void Check(const float (&did)[3]) { // after the next step: was it in his way?
++        if (std::exchange(last.is, false) == false) return;
++        const float into = -(did[0] * last.normal[0] + did[1] * last.normal[1] + did[2] * last.normal[2]);
++        auto& body = Of(last.body);
++        if (into < last.allowed + 0.004f) { ++body.right; return; }
++        ++body.wrong;
++    }
++} obstacles;
++struct Rules {
++    static constexpr std::uint32_t CROSS = 0x4000;
++    PadControls used{};
++    bool valid = false;
++    // the camera: around the world's up and up or down, per step
++    float rate[3][2]{}, stick[2][2]{}, run[2]{}, top[2]{}, under[2]{}, gain[2]{};
++    bool turns[2]{};
++    // Astro
++    Stick walk[2]{};
++    float moves[2][3]{}, own[2][3]{}, factor = 0, jump = 0;
++    std::uint32_t mode[2]{9, 9}, ground[2]{};
++    int holds = 0, factorHolds = 0;
++    bool curve = false, wasRest = false, starts = false;
++    static void Angles(const Rigid& c, float (&to)[2]) { to[0] = std::atan2(c.r[2][0], c.r[2][2]); to[1] = std::asin(std::clamp(c.r[2][1], -1.0f, 1.0f)); }
++    void World(const Stick& s, float (&to)[2]) const { // x and z
++        const auto *right = &At<float>(hero, 0xa70), *forward = &At<float>(hero, 0xa90);
++        to[0] = s.x * right[0] + s.y * forward[0];
++        to[1] = s.x * right[2] + s.y * forward[2];
++    }
++    void Step() { // after each step
++        const auto before = used;
++        PadControls newest{};
++        const bool was = std::exchange(valid, StepPace::Controls(used, newest, false));
++        if (!valid) { *this = {}; return; }
++        // the camera
++        float a[2], b[2];
++        Angles(cameraBefore, a); Angles(cameraNow, b);
++        const auto s = FirstCurve(used.sticks + 2);
++        for (int k = 0; k < 2; ++k) {
++            rate[2][k] = rate[1][k]; rate[1][k] = rate[0][k];
++            rate[0][k] = b[k] - a[k];
++            if (k == 0) rate[0][0] = std::remainder(rate[0][0], 6.28318531f);
++            stick[1][k] = stick[0][k];
++            stick[0][k] = k == 0 ? s.x : s.y;
++            run[k] = 0.86f * run[k] + 0.14f * stick[0][k];
++            const float changed = stick[0][k] - stick[1][k];
++            if (cameraSteps < 4 || !was) { turns[k] = turns[k] && cameraSteps >= 4; continue; }
++            if (std::abs(changed) <= 0.02f) continue;
++            const float answer = ((rate[0][k] - 0.86f * rate[1][k]) - (rate[1][k] - 0.86f * rate[2][k])) / 0.14f;
++            if (std::abs(changed) > 0.1f) {
++                const auto off = std::abs(answer - gain[k] * changed);
++                turns[k] = std::abs(gain[k]) > 1e-4f && off < 0.05f * std::abs(gain[k] * changed);
++                if (off > 0.2f * std::abs(gain[k] * changed)) top[k] = under[k] = 0; // another rule from here on
++            }
++            top[k] = 0.7f * top[k] + answer * changed;
++            under[k] = 0.7f * under[k] + changed * changed;
++            gain[k] = top[k] / under[k];
++        }
++        // Astro
++        walk[1] = walk[0]; mode[1] = mode[0]; ground[1] = ground[0];
++        std::memcpy(moves[1], moves[0], 12); std::memcpy(own[1], own[0], 12);
++        starts = false;
++        curve = hero != nullptr && astroKnown && WalkCurve(hero, used.sticks, walk[0]) && std::abs(walk[0].x - At<float>(hero, 0xa50)) < 1e-3f && std::abs(walk[0].y - At<float>(hero, 0xa54)) < 1e-3f;
++        if (!curve) { holds = 0; mode[0] = 9; return; }
++        mode[0] = At<std::uint32_t>(hero, 0xf00);
++        ground[0] = At<std::uint32_t>(hero, 0xb38) & 1;
++        std::memcpy(own[0], heroSpeed, 12);
++        for (int i = 0; i < 3; ++i) moves[0][i] = astroNow[i] - astroBefore[i];
++        obstacles.Check(moves[0]);
++        const bool stands = ground[0] != 0 && std::abs(own[0][1]) < 1e-6f;
++        if ((used.buttons & CROSS) != 0 && (before.buttons & CROSS) == 0 && ground[1] != 0 && mode[0] == 0) jump = own[0][1] > 0.5f && own[0][1] < 5 ? moves[0][1] : 0;
++        float w[2];
++        World(walk[0], w);
++        const float asked = std::sqrt(w[0] * w[0] + w[1] * w[1]), is = std::sqrt(own[0][0] * own[0][0] + own[0][2] * own[0][2]);
++        const bool rest = asked == 0 && is < 1e-4f;
++        if (mode[0] != 0 || !stands) holds = 0;
++        else if (rest) ++holds;
++        else if (wasRest && is < 1e-4f) starts = holds > 1 && factor > 0; // the step before the first one
++        else {
++            const float now = asked > 0.05f ? is / asked : 0;
++            const auto across = asked > 0.05f ? std::abs(own[0][0] * w[1] - own[0][2] * w[0]) : is;
++            factorHolds = now > 0.1f && std::abs(now - factor) < 0.02f * now ? factorHolds + 1 : 0;
++            if (now > 0.1f && factorHolds == 0) factor = now;
++            holds = factorHolds > 1 && across < 0.03f * is * asked ? holds + 1 : 0;
++        }
++        wasRest = rest && holds > 1;
++    }
++    // How much further than now the camera turns, and Astro's way until then, "part" of a step ahead.
++    struct Next { bool camera = false, astro = false; float turn[2]{}, way[3]{}; } next;
++    void Ahead(float part) {
++        next = {};
++        static const bool on = Setting("ANYPS5_EXTRA_INPUT");
++        PadControls was{}, now{};
++        if (!on || !valid || cameraSteps < 4 || !StepPace::Controls(was, now, true)) return;
++        const auto s = FirstCurve(now.sticks + 2);
++        for (int k = 0; k < 2; ++k) {
++            if (!turns[k]) continue;
++            const float expected = gain[k] * run[k];
++            if (std::abs(expected) > 0.002f && rate[0][k] / expected < 0.3f) continue; // at the end of its way
++            next.turn[k] = gain[k] * (0.86f * run[k] + 0.14f * (k == 0 ? s.x : s.y) - run[k]) * part;
++            next.camera = true;
++        }
++        if (!curve || mode[0] != 0 || mode[1] != 0) return;
++        float way[3] = {moves[0][0], moves[0][1], moves[0][2]};
++        if (ground[0] != 0 && ground[1] == 0) way[1] = 0; // has just landed
++        float leap = 0;
++        for (int i = 0; i < 3; ++i) leap += (moves[0][i] - moves[1][i]) * (moves[0][i] - moves[1][i]);
++        if (leap > 0.15f * 0.15f && !(ground[0] != 0 && ground[1] == 0)) { next.astro = true; return; } // put somewhere else: he stays there
++        // What he stands on carries him: his way without his own speed, the same in two steps, and no wall that holds him back.
++        // ANYPS5_EXTRA_CARRY=0: on such ground the newest stick is not used.
++        static const bool canCarry = Setting("ANYPS5_EXTRA_CARRY");
++        const auto carried = [&] {
++            if (!canCarry || ground[0] == 0 || ground[1] == 0) return false;
++            float change = 0;
++            for (int i = 0; i < 3; i += 2) { const float a = moves[0][i] - own[0][i] / 60, b = moves[1][i] - own[1][i] / 60; change += (a - b) * (a - b); }
++            const float walks = std::sqrt(own[0][0] * own[0][0] + own[0][2] * own[0][2]) / 60;
++            if (std::sqrt(change) > std::max(0.1f * walks, 1e-4f) || obstacles.Wall(own[0][0] / 60, own[0][2] / 60)) return false;
++            return true;
++        };
++        const bool jumps = jump > 0 && ground[0] != 0 && std::abs(own[0][1]) < 1e-6f && (now.buttons & CROSS) != 0 && (used.buttons & CROSS) == 0;
++        Stick newest;
++        if ((holds > 1 || starts) && WalkCurve(hero, now.sticks, newest)) {
++            float a[2], b[2];
++            World(walk[0], a); World(newest, b);
++            const float side = std::abs(moves[0][0] - own[0][0] / 60) + std::abs(moves[0][2] - own[0][2] / 60), full = std::sqrt(own[0][0] * own[0][0] + own[0][2] * own[0][2]) / 60;
++            if (starts) { way[0] += factor * b[0] / 60; way[2] += factor * b[1] / 60; }
++            else if (walk[0].x != 0 || walk[0].y != 0) { if (factor > 0 && (side < std::max(0.05f * full, 1e-4f) || carried())) { way[0] += factor * (b[0] - a[0]) / 60; way[2] += factor * (b[1] - a[1]) / 60; } }
++        }
++        if (jumps) way[1] = jump;
++        for (int i = 0; i < 3; ++i) next.way[i] = way[i] * part;
++        obstacles.Limit(next.way, ground[0] != 0 && !jumps, part);
++        next.astro = true;
++    }
++} rules;
++// Turns the camera around the point it looks at, the one next to Astro.
++void TurnCamera(Rigid& c, const float (&turn)[2]) {
++    const float d[3] = {-c.r[2][0], -c.r[2][1], -c.r[2][2]}, flat = std::max(std::sqrt(d[0] * d[0] + d[2] * d[2]), 0.2f);
++    const float away = astroKnown ? std::max(((astroNow[0] - c.p[0]) * d[0] + (astroNow[2] - c.p[2]) * d[2]) / flat, 0.1f) / flat : 0;
++    float at[3];
++    for (int i = 0; i < 3; ++i) at[i] = c.p[i] + d[i] * away;
++    const auto by = [&](const float (&t)[3]) {
++        Rigid arm{};
++        for (int i = 0; i < 3; ++i) arm.r[0][i] = c.p[i] - at[i];
++        TurnBy(arm, t, 1);
++        for (int i = 0; i < 3; ++i) c.p[i] = at[i] + arm.r[0][i];
++        TurnBy(c, t, 1);
++    };
++    by({0, turn[0], 0});
++    const float* f = c.r[2]; // up or down: around the level axis across it
++    if (const auto l = std::sqrt(f[0] * f[0] + f[2] * f[2]); l > 1e-3f) by({-f[2] / l * turn[1], 0, f[0] / l * turn[1]});
++}
++
++double APS5_VABI RendererStep() { return rendererStep; }
++
++// The renderer takes over a pose; several threads at once. An extra picture must know which ones the step has changed: those stand
++// still in it unless it moves them, and their motion data has to say so.
++struct Changed { std::uint8_t* pose; std::uint8_t place, skin; };
++std::vector<Changed> changed(1 << 15);
++std::atomic<std::uint32_t> changedCount{0};
++// The same poses by address, in the lowest bits what has changed: 1 place, 2 skin.
++std::array<std::atomic<std::uint64_t>, 1 << 16> changedBy{};
++std::size_t SlotOf(std::uint64_t pose) { return (pose * 0x9e3779b97f4a7c15ull) >> 48; }
++void Remember(const std::uint8_t* pose, std::uint64_t what) {
++    const auto key = reinterpret_cast<std::uint64_t>(pose);
++    for (std::size_t i = SlotOf(key), n = 0; n < 64; i = (i + 1) % changedBy.size(), ++n) {
++        auto there = changedBy[i].load(std::memory_order_relaxed);
++        if (there == 0 && changedBy[i].compare_exchange_strong(there, key | what, std::memory_order_relaxed)) return;
++        if ((there & ~15ull) == key) { changedBy[i].fetch_or(what, std::memory_order_relaxed); return; }
++    }
++}
++std::uint64_t ChangeOf(const std::uint8_t* pose) {
++    const auto key = reinterpret_cast<std::uint64_t>(pose);
++    for (std::size_t i = SlotOf(key), n = 0; n < 64; i = (i + 1) % changedBy.size(), ++n) {
++        const auto there = changedBy[i].load(std::memory_order_relaxed);
++        if ((there & ~15ull) == key) return there & 15;
++        if (there == 0) return 0;
++    }
++    return 0;
++}
++void ForgetChanged() {
++    const auto count = std::min<std::uint32_t>(changedCount.exchange(0), changed.size());
++    for (std::uint32_t i = 0; i < count; ++i) {
++        const auto key = reinterpret_cast<std::uint64_t>(changed[i].pose);
++        for (std::size_t at = SlotOf(key), n = 0; n < 64; at = (at + 1) % changedBy.size(), ++n) changedBy[at].store(0, std::memory_order_relaxed);
++    }
++}
++// An extra picture shows most things where the normal one has them: it uses the same copy of the pose, for now and for the picture before.
++void SamePose(std::uint8_t* pose, std::uint64_t what) {
++    const auto* model = At<const std::uint8_t*>(pose, 0);
++    if ((what & 1) != 0 && model != nullptr) if (auto *now = bonesOf(pose, 8), *before = bonesOf(pose, 0x10); now != nullptr && before != nullptr) std::memcpy(before, now, At<const std::uint16_t>(const_cast<std::uint8_t*>(model), 0x1c) * 64);
++    if ((what & 2) != 0 && model != nullptr) if (auto *now = bonesOf(pose, 0x20), *before = bonesOf(pose, 0x28); now != nullptr && before != nullptr) std::memcpy(before, now, At<const std::uint16_t>(const_cast<std::uint8_t*>(model), 0x2e) * 48);
++    At<void*>(pose, 0x38) = At<void*>(pose, 0x28) != nullptr ? At<void*>(pose, 0x30) : nullptr;
++}
++float ahead = 0.5f; // of a step
++struct Following { bool wanted = false; float part = 0; double seconds = 0; } following;
++bool followed = false;
++float lastPart = 0.5f;  // how far ahead the matrices of the last copied step are
++bool othersNow = false; // this extra picture shows everything ahead
++
++// Everything that moves is ahead in an extra picture, by its own speed. When the renderer takes over what a step has changed, the matrices
++// for the extra picture are calculated on the way, in the same jobs; the extra picture then only gets other pointers for as long as it is
++// copied. Whoever turns back, stops or starts is not where its speed says: how far off the last extra picture was tells how much of the
++// speed to use now. ANYPS5_EXTRA_OTHERS=0: only Astro and the camera are ahead.
++bool Others() { static const bool on = Setting("ANYPS5_EXTRA_OTHERS"); return on; }
++struct Track {
++    std::uint8_t* model;
++    Matrix* next;                  // the bones in the world at the moment of the extra picture
++    std::uint32_t bones, room;
++    std::uint32_t step, drawn;     // the last step that has changed it, the last one with an extra picture that showed "next"
++    std::uint8_t what;             // has changed: 1 place, 2 skin
++    float use, useShown;           // how much of the speed; in the last extra picture
++    Matrix place, placeNext;
++    float turn[2][3][3];           // Astro only: how his axes have changed in the last step and in the one before
++    std::uint32_t limbs;           // Astro only: the step for which his animation is ahead
++    void* card;                    // the skin in the extra picture
++    std::uint8_t *now, *before;    // the game's pointers while the extra picture has its own
++};
++constexpr std::size_t TRACKS = 1 << 16;
++std::array<std::atomic<std::uint64_t>, TRACKS> trackOf{};
++Track* tracks = nullptr;
++std::uint8_t *trackRoom = nullptr;
++constexpr std::size_t TRACK_ROOM = 128u << 20;
++std::atomic<std::size_t> trackUsed{0};
++std::atomic<std::uint32_t> trackCount{0}, touchedCount{0};
++std::array<std::uint8_t*, 1 << 14> touched{};
++std::array<Track*, 1 << 14> touchedTrack{};
++std::uint32_t stepNumber = 1; // of the steps that the renderer has copied
++Track* TrackOf(const std::uint8_t* pose, bool make) {
++    const auto key = reinterpret_cast<std::uint64_t>(pose);
++    for (std::size_t i = SlotOf(key), n = 0; n < 64; i = (i + 1) % TRACKS, ++n) {
++        auto there = trackOf[i].load(std::memory_order_acquire);
++        if (there == key) return &tracks[i];
++        if (there != 0) continue;
++        if (!make) return nullptr;
++        if (trackOf[i].compare_exchange_strong(there, key)) { trackCount.fetch_add(1, std::memory_order_relaxed); tracks[i] = {}; return &tracks[i]; }
++        if (there == key) return &tracks[i];
++    }
++    return nullptr;
++}
++void PrepareTracks() { // before each step's copy
++    if (!Others()) return;
++    if (tracks == nullptr) {
++        tracks = static_cast<Track*>(VirtualAlloc(nullptr, TRACKS * sizeof(Track), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++        trackRoom = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, TRACK_ROOM, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++    }
++    ++stepNumber;
++    if (trackCount.load() > TRACKS / 2 || trackUsed.load() > TRACK_ROOM - (16u << 20)) { // what is gone is never taken out: from the start again
++        for (auto& t : trackOf) t.store(0, std::memory_order_relaxed);
++        trackCount = 0;
++        trackUsed = 0;
++    }
++}
++// A step has changed the pose and the renderer has just taken it: "now" and "before" are the step's and the last one's.
++void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
++    auto* t = TrackOf(pose, true);
++    auto* model = At<std::uint8_t*>(pose, 0);
++    if (t == nullptr || model == nullptr) return;
++    const auto n = static_cast<std::uint32_t>(BoneCount(pose));
++    auto* now = reinterpret_cast<Matrix*>(bonesOf(pose, 8));
++    auto* before = reinterpret_cast<Matrix*>(bonesOf(pose, 0x10));
++    const bool known = t->model == model && t->bones == n && t->step == stepNumber - 1 && !fresh;
++    if (n > t->room) {
++        const auto bytes = (n * sizeof(Matrix) + 63) & ~std::size_t{63};
++        const auto at = trackUsed.fetch_add(bytes);
++        if (at + bytes > TRACK_ROOM) { t->model = nullptr; return; }
++        t->next = reinterpret_cast<Matrix*>(trackRoom + at);
++        t->room = n;
++    }
++    const auto last = t->step;
++    const auto lastWhat = t->what;
++    const bool shown = t->model == model && t->bones == n && t->drawn == stepNumber - 1 && t->drawn == last;
++    t->model = model; t->bones = n; t->step = stepNumber; t->what = static_cast<std::uint8_t>(what);
++    t->use = 0;
++    const auto part = lastPart;
++    const auto placeBefore = t->place;
++    t->place = At<Matrix>(pose, 0x110);
++    t->placeNext = t->place;
++    if (!astro.empty() && std::any_of(astro.begin(), astro.end(), [&](const Object& o) { return o.pose == pose; })) {
++        std::memcpy(t->turn[1], t->turn[0], sizeof(t->turn[0]));
++        for (int r = 0; r < 3; ++r) for (int i = 0; i < 3; ++i) t->turn[0][r][i] = t->step == last + 1 ? t->place.m[r][i] - placeBefore.m[r][i] : 0;
++    }
++    if ((what & 1) == 0 || now == nullptr || before == nullptr || t->next == nullptr) { if (now != nullptr && t->next != nullptr) std::memcpy(t->next, now, n * sizeof(Matrix)); return; }
++    // The next extra picture's bones as if the speed stayed; the last one's become the start of this picture's motion data.
++    const auto ahead4 = _mm_set1_ps(part), half = _mm_set1_ps(0.5f);
++    auto speed = _mm_setzero_ps(), change = _mm_setzero_ps(), turnMost = _mm_setzero_ps();
++    const auto positive = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
++    const bool wasPlace = known && (lastWhat & 1) != 0;
++    const auto back = _mm_set1_ps(part > 0 ? 1 / part : 0);
++    for (std::uint32_t i = 0; i < n; ++i) {
++        for (int r = 0; r < 4; ++r) {
++            const auto a = _mm_loadu_ps(now[i].m[r]), b = _mm_loadu_ps(before[i].m[r]), c = _mm_loadu_ps(t->next[i].m[r]);
++            const auto d = _mm_sub_ps(a, b);
++            const auto e = _mm_sub_ps(d, _mm_mul_ps(_mm_sub_ps(c, b), back)); // against the speed one step ago
++            speed = _mm_add_ps(speed, _mm_mul_ps(d, d));
++            change = _mm_add_ps(change, _mm_mul_ps(e, e));
++            if (r < 3) turnMost = _mm_max_ps(turnMost, _mm_and_ps(d, positive));
++            if (shown) _mm_storeu_ps(before[i].m[r], c);
++            _mm_storeu_ps(t->next[i].m[r], _mm_add_ps(a, _mm_mul_ps(d, ahead4)));
++        }
++    }
++    alignas(16) float s[4], c[4], w[4];
++    _mm_store_ps(s, speed); _mm_store_ps(c, change); _mm_store_ps(w, turnMost);
++    const auto moved2 = s[0] + s[1] + s[2] + s[3], changed2 = c[0] + c[1] + c[2] + c[3];
++    if (!wasPlace || moved2 < 1e-12f) return;
++    const auto off = std::sqrt(changed2 / moved2); // 0 the same speed, 1 from rest, 2 turned back
++    t->use = std::clamp((0.9f - off) / 0.4f, 0.0f, 1.0f);
++    if (t->use <= 0) return;
++    const auto mix = _mm_set1_ps(t->use);
++    const auto turned = std::max({w[0], w[1], w[2]});
++    const bool rigid = At<std::uint16_t>(model, 0x2e) == 0 || At<void*>(pose, 0x20) == nullptr;
++    if (t->use < 1 || (rigid && turned > 0.05f)) for (std::uint32_t i = 0; i < n; ++i) for (int r = 0; r < 4; ++r) {
++        const auto a = _mm_loadu_ps(now[i].m[r]);
++        auto x = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(t->next[i].m[r]), a), mix));
++        if (rigid && r < 3) { // the axes keep their length; where several bones pull at one skin they must not, or it would tear
++            const auto old = _mm_dp_ps(a, a, 0x7f), is = _mm_dp_ps(x, x, 0x7f);
++            if (_mm_cvtss_f32(is) > 1e-12f) x = _mm_mul_ps(x, _mm_sqrt_ps(_mm_div_ps(old, is)));
++        }
++        _mm_storeu_ps(t->next[i].m[r], x);
++    }
++    for (int r = 0; r < 4; ++r) {
++        const auto a = _mm_loadu_ps(t->place.m[r]);
++        _mm_storeu_ps(t->placeNext.m[r], _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(a, _mm_loadu_ps(placeBefore.m[r])), _mm_mul_ps(ahead4, mix))));
++    }
++}
++// The normal picture, after the renderer has taken a pose.
++void NormalTaken(std::uint8_t* pose, std::uint64_t what, bool fresh) {
++    if (what == 0) {
++        auto* t = TrackOf(pose, false);
++        if (t == nullptr || t->drawn != stepNumber - 1 || t->step != t->drawn || t->model != At<std::uint8_t*>(pose, 0)) return;
++        // stopped: from where the extra picture showed it to where it is
++        if ((t->what & 1) != 0) if (auto* before = bonesOf(pose, 0x10); before != nullptr) std::memcpy(before, t->next, t->bones * sizeof(Matrix));
++        if (t->card != nullptr && At<void*>(pose, 0x38) != nullptr) At<void*>(pose, 0x38) = t->card;
++        return;
++    }
++    auto* t = TrackOf(pose, false);
++    auto* card = t != nullptr && t->drawn == stepNumber - 1 && t->model == At<std::uint8_t*>(pose, 0) ? t->card : nullptr;
++    Ahead(pose, what, fresh);
++    if (card != nullptr && !fresh && At<void*>(pose, 0x38) != nullptr) At<void*>(pose, 0x38) = card;
++}
++// Astro's animations. His next pose comes from his own last half minute: animations repeat, so the moments when he stood and moved most like now
++// tell how it goes on. Mixed with his present movement, by which of the two was right just before. Only his bones as the animation gives them
++// (+0x18, as seen from his place) are used, so where he is and where he looks does not matter. Where he goes in the next step counts as well: that
++// is known already, and tells a jump from standing still. ANYPS5_EXTRA_LIMBS=0: his bones do not move ahead
++struct Limbs {
++    static constexpr std::uint32_t KEEP = 2048, POINTS = 24, WAY = POINTS * 6, VALUES = WAY + 8;
++    struct Part { std::uint8_t *pose, *model; std::uint32_t bones, first; Matrix* steps; bool seen; };
++    std::vector<Part> parts;
++    float* seen = nullptr;            // of each step: places of some bones, their speeds, his way in the next step, how that way has changed
++    Matrix place{};                   // his, now
++    std::uint32_t steps = 0;          // so many are known since the last new body
++    struct Like { std::uint32_t step; float weight; };
++    std::array<Like, 3> like{};
++    float memory = 0, kept = 0;       // the share of the memory, how much of the speed stays
++    float offMemory = 1e-3f, offSpeed = 1e-3f;
++    alignas(32) float saidMemory[POINTS * 3 + 8]{}, saidSpeed[POINTS * 3 + 8]{};
++    bool said = false;
++    std::vector<Matrix> next;
++    static bool On() { static const bool on = Setting("ANYPS5_EXTRA_LIMBS"); return on; }
++    float* Seen(std::uint32_t step) { return seen + static_cast<std::size_t>(step % KEEP) * VALUES; }
++    static constexpr float SPEED = 4;
++    static Matrix* At0(const Part& p, std::uint32_t step) { return p.steps + static_cast<std::size_t>(step % KEEP) * p.bones; }
++    static float Squares(const float* a, const float* b, int n) {
++        auto sum = _mm_setzero_ps();
++        for (int i = 0; i < n; i += 4) { const auto d = _mm_sub_ps(_mm_load_ps(a + i), _mm_load_ps(b + i)); sum = _mm_add_ps(sum, _mm_mul_ps(d, d)); }
++        alignas(16) float s[4]; _mm_store_ps(s, sum);
++        return s[0] + s[1] + s[2] + s[3];
++    }
++    void Forget() {
++        for (auto& p : parts) if (p.steps != nullptr) VirtualFree(p.steps, 0, MEM_RELEASE);
++        parts.clear();
++        steps = 0; said = false; memory = 0; kept = 0; offMemory = offSpeed = 1e-3f;
++    }
++    // A way of one step, from "place" and as seen from there.
++    void Way(float* to, const float* last, const float (&way)[3]) const {
++        static const float weight = std::sqrt(static_cast<float>(POINTS));
++        for (int r = 0; r < 3; ++r) {
++            float along = 0, length = 1e-12f;
++            for (int i = 0; i < 3; ++i) { along += way[i] * place.m[r][i]; length += place.m[r][i] * place.m[r][i]; }
++            to[WAY + r] = weight * along / std::sqrt(length);
++            to[WAY + 4 + r] = last != nullptr ? 4 * (to[WAY + r] - last[WAY + r]) : 0;
++        }
++    }
++    // After each step: what he looks like now and how good the last forecasts were.
++    void Step() {
++        if (!On()) return;
++        const auto local = [](const std::uint8_t* pose) { return reinterpret_cast<const Matrix*>(bonesOf(const_cast<std::uint8_t*>(pose), 0x18)); };
++        if (astro.empty() || astro[0].pose == nullptr || astro[0].model == nullptr || local(astro[0].pose) == nullptr) { if (!parts.empty()) Forget(); return; }
++        if (!parts.empty() && (parts[0].pose != astro[0].pose || parts[0].model != astro[0].model)) Forget();
++        if (seen == nullptr) seen = static_cast<float*>(VirtualAlloc(nullptr, sizeof(float) * VALUES * KEEP, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++        if (seen == nullptr) return;
++        const auto now = steps++;
++        for (auto& p : parts) p.seen = false;
++        for (const auto& o : astro) {
++            if (o.pose == nullptr || o.model == nullptr || At<std::uint8_t*>(o.pose, 0) != o.model || local(o.pose) == nullptr) continue;
++            auto p = std::find_if(parts.begin(), parts.end(), [&](const Part& q) { return q.pose == o.pose; });
++            const auto n = static_cast<std::uint32_t>(BoneCount(o.pose));
++            if (p != parts.end() && (p->model != o.model || p->bones != n)) { VirtualFree(p->steps, 0, MEM_RELEASE); parts.erase(p); p = parts.end(); }
++            if (p == parts.end()) {
++                auto* room = static_cast<Matrix*>(VirtualAlloc(nullptr, sizeof(Matrix) * n * KEEP, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++                if (room == nullptr) continue;
++                parts.push_back({o.pose, o.model, n, now, room, false});
++                p = parts.end() - 1;
++            }
++            p->seen = true;
++            std::memcpy(At0(*p, now), local(o.pose), n * sizeof(Matrix));
++        }
++        std::erase_if(parts, [](const Part& p) { if (!p.seen) VirtualFree(p.steps, 0, MEM_RELEASE); return !p.seen; });
++        if (parts.empty()) { Forget(); return; }
++        const auto& body = parts[0];
++        const auto* bones = At0(body, now);
++        auto* is = Seen(now);
++        const auto* was = now > 0 ? Seen(now - 1) : is;
++        alignas(32) float moved[POINTS * 3 + 8]{};
++        const auto placeNow = At<Matrix>(astro[0].at, 0xf0);
++        if (now > 0) { // the last step's way is known now
++            float went[3];
++            for (int i = 0; i < 3; ++i) went[i] = placeNow.m[3][i] - place.m[3][i];
++            Way(Seen(now - 1), now > 1 ? Seen(now - 2) : nullptr, went);
++        }
++        place = placeNow;
++        for (std::uint32_t i = 0; i < POINTS; ++i) for (int k = 0; k < 3; ++k) {
++            const auto at = i * 3 + k;
++            is[at] = bones[i * body.bones / POINTS].m[3][k];
++            moved[at] = now > 0 ? is[at] - was[at] : 0;
++            is[POINTS * 3 + at] = moved[at] * SPEED;
++        }
++        if (said) {
++            offMemory = 0.5f * offMemory + 0.5f * std::sqrt(Squares(moved, saidMemory, POINTS * 3));
++            offSpeed = 0.5f * offSpeed + 0.5f * std::sqrt(Squares(moved, saidSpeed, POINTS * 3));
++        }
++        said = false; memory = 0; kept = 0;
++    }
++    // Before an extra picture: how it goes on, if he goes this way in the next step.
++    void Forecast(const float (&way)[3]) {
++        said = false; memory = 0; kept = 0; like = {};
++        if (!On() || steps < 4 || parts.empty()) return;
++        const auto now = steps - 1;
++        auto* is = Seen(now);
++        const auto *was = Seen(now - 1), *before = was + POINTS * 3; // his speed one step ago, times SPEED
++        Way(is, was, way);
++        float moved[POINTS * 3];
++        for (std::uint32_t i = 0; i < POINTS * 3; ++i) moved[i] = is[i] - was[i];
++        float same = 0, all = 1e-12f;
++        for (std::uint32_t i = 0; i < POINTS * 3; ++i) { same += moved[i] * before[i] / SPEED; all += before[i] * before[i] / (SPEED * SPEED); }
++        kept = std::clamp(same / all, 0.0f, 1.0f);
++        std::array<float, 3> gap{1e30f, 1e30f, 1e30f};
++        for (std::uint32_t j = now > KEEP - 2 ? now - (KEEP - 2) : 1; j < now; ++j) {
++            const auto d = Squares(is, Seen(j), VALUES);
++            if (d >= gap[2]) continue;
++            int at = 2;
++            for (; at > 0 && d < gap[at - 1]; --at) { gap[at] = gap[at - 1]; like[at] = like[at - 1]; }
++            gap[at] = d; like[at].step = j;
++        }
++        float sum = 0;
++        for (int i = 0; i < 3; ++i) { like[i].weight = gap[i] < 1e29f ? 1 / (gap[i] + 1e-9f) : 0; sum += like[i].weight; }
++        if (sum <= 0) return;
++        for (auto& l : like) l.weight /= sum;
++        for (std::uint32_t i = 0; i < POINTS * 3; ++i) {
++            saidMemory[i] = 0;
++            for (const auto& l : like) if (l.weight > 0) saidMemory[i] += l.weight * (Seen(l.step + 1)[i] - Seen(l.step)[i]);
++            saidSpeed[i] = kept * moved[i];
++        }
++        said = true;
++        memory = offSpeed * offSpeed / (offSpeed * offSpeed + offMemory * offMemory + 1e-12f);
++    }
++    // His bones a part of a step later, as seen from his place.
++    const Matrix* Ahead(std::uint8_t* pose, float part) {
++        if (!On() || !said) return nullptr;
++        const auto p = std::find_if(parts.begin(), parts.end(), [&](const Part& q) { return q.pose == pose; });
++        if (p == parts.end() || steps < p->first + 3 || At<std::uint8_t*>(pose, 0) != p->model) return nullptr;
++        const auto *is = At0(*p, steps - 1), *was = At0(*p, steps - 2);
++        next.assign(is, is + p->bones);
++        float known = 0;
++        for (const auto& l : like) if (l.step >= p->first) known += l.weight;
++        const auto mine = known > 0.999f ? memory : 0.0f;
++        const auto add = [&](const Matrix* to, const Matrix* from, float share) {
++            const auto by = _mm_set1_ps(share * part);
++            for (std::uint32_t i = 0; i < p->bones; ++i) for (int r = 0; r < 4; ++r) _mm_storeu_ps(next[i].m[r], _mm_add_ps(_mm_loadu_ps(next[i].m[r]), _mm_mul_ps(by, _mm_sub_ps(_mm_loadu_ps(to[i].m[r]), _mm_loadu_ps(from[i].m[r])))));
++        };
++        if (mine > 0) for (const auto& l : like) if (l.weight > 0) add(At0(*p, l.step + 1), At0(*p, l.step), mine * l.weight);
++        add(is, was, (1 - mine) * kept);
++        return next.data();
++    }
++} limbs;
++Matrix Times(const Matrix& a, const Matrix& b) { // first a, then b
++    Matrix out;
++    const __m128 rows[4] = {_mm_loadu_ps(b.m[0]), _mm_loadu_ps(b.m[1]), _mm_loadu_ps(b.m[2]), _mm_loadu_ps(b.m[3])};
++    for (int r = 0; r < 4; ++r) {
++        const auto x = _mm_loadu_ps(a.m[r]);
++        _mm_storeu_ps(out.m[r], _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(x, x, 0x00), rows[0]), _mm_mul_ps(_mm_shuffle_ps(x, x, 0x55), rows[1])),
++                                           _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(x, x, 0xaa), rows[2]), _mm_mul_ps(_mm_shuffle_ps(x, x, 0xff), rows[3]))));
++    }
++    return out;
++}
++// The skin that belongs to bones as seen from the model's place, as the game calculates it (0x1c27960).
++void Skin(std::uint8_t* model, const Matrix* bones, float* to) {
++    const auto n = At<const std::uint16_t>(model, 0x2e);
++    const auto* rest = At<const Matrix* const>(model, 0x180);
++    const auto* which = At<const std::uint8_t* const>(model, 0x198) + 0x10;
++    for (std::uint32_t k = 0; k < n; ++k, to += 12, which += 0x28) {
++        std::int32_t bone = 0;
++        std::memcpy(&bone, which, 4);
++        const auto m = Times(rest[k], *reinterpret_cast<const Matrix*>(reinterpret_cast<const std::uint8_t*>(bones) + static_cast<std::ptrdiff_t>(bone) * 64));
++        for (int c = 0; c < 3; ++c) for (int r = 0; r < 4; ++r) to[c * 4 + r] = m.m[r][c];
++    }
++}
++// What hangs on bones (the parts of a pose, +0xc8) is where they are, as in TakePose (0x1c28750).
++void PutParts(std::uint8_t* pose, const Matrix* bones, int depth = 0) {
++    auto *model = At<std::uint8_t*>(pose, 0), *parts = At<std::uint8_t*>(pose, 0xc8);
++    if (model == nullptr || parts == nullptr || depth > 3) return;
++    for (std::uint32_t i = 0, n = At<std::uint16_t>(model, 0x32); i < n; ++i) {
++        auto* part = At<std::uint8_t*>(parts, static_cast<int>(i * 0x30));
++        if (part == nullptr || At<std::uint8_t*>(part, 0) == nullptr) continue;
++        const auto *now = reinterpret_cast<const Matrix*>(bonesOf(part, 8)), *local = reinterpret_cast<const Matrix*>(bonesOf(part, 0x18));
++        if (now == nullptr || local == nullptr) continue;
++        auto* t = TrackOf(part, false);
++        if (t == nullptr || t->step != stepNumber) { Ahead(part, 1, true); t = TrackOf(part, false); }
++        if (t == nullptr || t->model != At<std::uint8_t*>(part, 0) || t->next == nullptr) continue;
++        t->placeNext = bones[At<std::int32_t>(parts, static_cast<int>(i * 0x30 + 0x20))];
++        for (std::uint32_t b = 0; b < t->bones; ++b) {
++            const auto to = Times(local[b], t->placeNext), from = Times(local[b], t->place);
++            for (int r = 0; r < 4; ++r) _mm_storeu_ps(t->next[b].m[r], _mm_add_ps(_mm_loadu_ps(now[b].m[r]), _mm_sub_ps(_mm_loadu_ps(to.m[r]), _mm_loadu_ps(from.m[r]))));
++        }
++        t->use = std::max(t->use, 1e-6f);
++        PutParts(part, t->next, depth + 1);
++    }
++}
++// Astro's way is known better than by his speed: his bones keep their own movement and get this way instead of the step's.
++void PutAstro(const float (&way)[3], float part) {
++    const float whole[3] = {way[0] / part, way[1] / part, way[2] / part};
++    limbs.Forecast(whole);
++    for (const auto& o : astro) {
++        auto* pose = o.pose;
++        if (pose == nullptr || At<std::uint8_t*>(pose, 0) == nullptr) continue;
++        auto* t = TrackOf(pose, false);
++        if (t == nullptr || t->step != stepNumber) { // the step has left it alone
++            Ahead(pose, 1, true);
++            t = TrackOf(pose, false);
++        }
++        const auto* now = reinterpret_cast<const Matrix*>(bonesOf(pose, 8));
++        if (t == nullptr || t->model != At<std::uint8_t*>(pose, 0) || t->next == nullptr || now == nullptr) continue;
++        t->limbs = 0;
++        if (const auto *local = reinterpret_cast<const Matrix*>(bonesOf(pose, 0x18)), *later = limbs.Ahead(pose, part); later != nullptr && local != nullptr) {
++            auto place = t->place;
++            float same = 0, all = 1e-12f; // does he keep turning?
++            for (int r = 0; r < 3; ++r) for (int i = 0; i < 3; ++i) { same += t->turn[0][r][i] * t->turn[1][r][i]; all += t->turn[1][r][i] * t->turn[1][r][i]; }
++            const auto turns = std::clamp(same / all, 0.0f, 1.0f) * part;
++            for (int r = 0; r < 3; ++r) {
++                float old = 0, is = 0;
++                for (int i = 0; i < 3; ++i) { old += place.m[r][i] * place.m[r][i]; place.m[r][i] += t->turn[0][r][i] * turns; is += place.m[r][i] * place.m[r][i]; }
++                if (is > 1e-12f) for (int i = 0; i < 3; ++i) place.m[r][i] *= std::sqrt(old / is);
++            }
++            for (int i = 0; i < 3; ++i) place.m[3][i] += way[i];
++            // what changes is added to the bones that he has, in case the game has changed them after the animation
++            for (std::uint32_t i = 0; i < t->bones; ++i) {
++                const auto to = Times(later[i], place), from = Times(local[i], t->place);
++                for (int r = 0; r < 4; ++r) _mm_storeu_ps(t->next[i].m[r], _mm_add_ps(_mm_loadu_ps(now[i].m[r]), _mm_sub_ps(_mm_loadu_ps(to.m[r]), _mm_loadu_ps(from.m[r]))));
++            }
++            t->placeNext = place;
++            t->use = 1;
++            t->limbs = limbs.steps;
++            PutParts(pose, t->next);
++            continue;
++        }
++        if (t->use <= 0) { std::memcpy(t->next, now, t->bones * sizeof(Matrix)); t->placeNext = t->place; }
++        const auto of = std::max(t->use, 0.0f) * part;
++        const auto add = _mm_setr_ps(way[0] - (astroNow[0] - astroBefore[0]) * of, way[1] - (astroNow[1] - astroBefore[1]) * of, way[2] - (astroNow[2] - astroBefore[2]) * of, 0);
++        for (std::uint32_t i = 0; i < t->bones; ++i) _mm_storeu_ps(t->next[i].m[3], _mm_add_ps(_mm_loadu_ps(t->next[i].m[3]), add));
++        _mm_storeu_ps(t->placeNext.m[3], _mm_add_ps(_mm_loadu_ps(t->placeNext.m[3]), add));
++        t->use = std::max(t->use, 1e-6f);
++    }
++}
++// The extra picture; false: as the normal one has it.
++bool ExtraTaken(std::uint8_t* pose, void* memory) {
++    auto* t = TrackOf(pose, false);
++    if (t == nullptr || t->step != stepNumber || t->use <= 0 || t->model != At<std::uint8_t*>(pose, 0)) return false;
++    const auto i = touchedCount.fetch_add(1, std::memory_order_relaxed);
++    if (i >= touched.size()) return false;
++    touched[i] = pose;
++    touchedTrack[i] = t;
++    t->now = bonesOf(pose, 8);
++    t->before = bonesOf(pose, 0x10);
++    At<void*>(pose, 8) = t->next;
++    At<void*>(pose, 0x10) = t->now;
++    At<Matrix>(pose, 0x110) = t->placeNext;
++    t->card = At<void*>(pose, 0x30);
++    if (const auto *skin = reinterpret_cast<const float*>(bonesOf(pose, 0x20)), *old = reinterpret_cast<const float*>(bonesOf(pose, 0x28)); t->card != nullptr && skin != nullptr && old != nullptr && (t->what & 2) != 0) {
++        const std::uint32_t n = At<std::uint16_t>(t->model, 0x2e);
++        auto* table = At<void**>(memory, 0);
++        auto* to = static_cast<float*>(reinterpret_cast<void* (APS5_VABI*)(void*, std::uint64_t, std::uint64_t)>(table[2])(memory, n * 48ull, 16));
++        if (to != nullptr) {
++            const auto* later = t->limbs == limbs.steps && t->limbs != 0 ? limbs.Ahead(pose, lastPart) : nullptr;
++            if (later != nullptr) { alignas(16) static thread_local float skins[256 * 12]; if (n <= 256) { Skin(t->model, later, skins); std::memcpy(to, skins, n * 48ull); } }
++            const auto mix = _mm_set1_ps(t->use * (lastPart));
++            if (later == nullptr || n > 256) for (std::uint32_t k = 0; k < n * 12; k += 4) { const auto a = _mm_loadu_ps(skin + k); _mm_storeu_ps(to + k, _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(a, _mm_loadu_ps(old + k)), mix))); }
++            At<void*>(pose, 0x38) = t->card;
++            At<void*>(pose, 0x30) = to;
++            t->card = to;
++        }
++    } else At<void*>(pose, 0x38) = t->card;
++    t->drawn = stepNumber;
++    t->useShown = t->limbs != 0 ? limbs.memory : t->use;
++    return true;
++}
++void PutPointersBack() {
++    const auto n = std::min<std::uint32_t>(touchedCount.exchange(0), touched.size());
++    for (std::uint32_t i = 0; i < n; ++i) {
++        auto* pose = touched[i];
++        auto* t = touchedTrack[i];
++        At<void*>(pose, 8) = t->now;
++        At<void*>(pose, 0x10) = t->before;
++        At<Matrix>(pose, 0x110) = t->place;
++    }
++}
++std::uint64_t APS5_VABI TakePose(std::uint8_t* pose, void* memory) {
++    if (!extraNow) {
++        const std::uint64_t what = (pose[0x1f8] != 0 ? 1 : 0) | (pose[0x1f9] != 0 ? 2 : 0);
++        if (what != 0 && !Others()) {
++            if (const auto i = changedCount.fetch_add(1, std::memory_order_relaxed); i < changed.size()) {
++                changed[i] = {pose, pose[0x1f8], pose[0x1f9]};
++                Remember(pose, what);
++            }
++        }
++        if (!Others()) return Game<std::uint64_t>(0x1c27620, static_cast<void*>(pose), memory);
++        const auto fe = pose[0x1fe];
++        const auto r = Game<std::uint64_t>(0x1c27620, static_cast<void*>(pose), memory);
++        NormalTaken(pose, what, fe != 0);
++        return r;
++    } else {
++        const auto* t = Others() ? TrackOf(pose, false) : nullptr;
++        const auto what = Others() ? (t != nullptr && t->step == stepNumber ? t->what : 0) : ChangeOf(pose);
++        const bool simple = (pose[0x1f8] | pose[0x1f9]) == 0 && At<void*>(pose, 0x208) == nullptr && (At<void*>(pose, 0x30) != nullptr || At<void*>(pose, 0x20) == nullptr);
++        if (simple) {
++            const bool ahead = Others() && othersNow && ExtraTaken(pose, memory);
++            // one that was ahead and has stopped since: its motion data once more
++            if (!ahead) SamePose(pose, what | (t != nullptr && t->step == stepNumber - 1 && t->drawn == stepNumber - 1 ? t->what : 0));
++            // the parts that hang on it, if the step has changed them
++            auto* model = At<std::uint8_t*>(pose, 0);
++            auto* parts = At<std::uint8_t*>(pose, 0xc8);
++            if (model != nullptr && parts != nullptr) for (std::uint32_t i = 0, n = At<std::uint16_t>(model, 0x32); i < n; ++i) if (auto* part = At<std::uint8_t*>(parts, static_cast<int>(i * 0x30)); part != nullptr) {
++                const auto* p = Others() ? TrackOf(part, false) : nullptr;
++                if (Others() ? p != nullptr && p->step + 1 >= stepNumber : ChangeOf(part) != 0) TakePose(part, memory);
++            }
++            return 0;
++        }
++        const auto changeOf = [](const std::uint8_t* o) -> std::uint64_t { if (!Others()) return ChangeOf(o); const auto* p = TrackOf(o, false); return p != nullptr && p->step == stepNumber ? p->what : 0; };
++        pose[0x1f8] |= what & 1;
++        pose[0x1f9] |= (what & 2) >> 1;
++        if (auto *model = At<std::uint8_t*>(pose, 0), *parts = At<std::uint8_t*>(pose, 0xc8); model != nullptr && parts != nullptr)
++            for (std::uint32_t i = 0, n = At<std::uint16_t>(model, 0x32); i < n; ++i) if (auto* part = At<std::uint8_t*>(parts, static_cast<int>(i * 0x30)); part != nullptr) part[0x1f8] |= changeOf(part) & 1;
++    }
++    return Game<std::uint64_t>(0x1c27620, static_cast<void*>(pose), memory);
++}
++
++// What drawing takes from the renderer besides the copied data: which of the three sets is the current one.
++struct Current { std::uint64_t world, ui; std::uint32_t count, index; };
++Current& Now3(std::uint8_t* engine) { return At<Current>(engine, 0x265f40); }
++// The renderer has one memory for all lists of a picture, emptied when the next one is copied. An extra picture that is copied before the
++// normal one is drawn needs its own.
++struct Memory { std::uint8_t head[16]; std::uint8_t *first, *next, *end; std::uint64_t bytes; std::uint8_t rest[8]; };
++Memory extraMemory{};
++Memory* usualMemory = nullptr;
++// The three memories for data that the card reads are used in turn, and the card is up to three pictures behind drawing. Copying one picture
++// further ahead needs three more.
++constexpr int CARD_MEMORIES = 6;
++Memory moreCardMemory[3]{};
++Memory* cardMemory[CARD_MEMORIES]{};
++int cardTurn = 0;
++// Memory that the card can read, outside the game's own pools: a full pool must neither end the extra pictures nor be made smaller by them.
++std::uint8_t* CardMemory(std::size_t bytes) {
++    const auto kernel = GetModuleHandleW(L"libkernel.prx");
++    if (kernel == nullptr) return nullptr;
++    const auto size = reinterpret_cast<std::size_t(APS5_VABI*)()>(GetProcAddress(kernel, "pO96TwzOm5E")); // sceKernelGetDirectMemorySize
++    const auto take = reinterpret_cast<int(APS5_VABI*)(std::int64_t, std::int64_t, std::size_t, std::size_t, int, std::int64_t*)>(GetProcAddress(kernel, "rTXw65xmLIA")); // sceKernelAllocateDirectMemory
++    const auto map = reinterpret_cast<int(APS5_VABI*)(void**, std::size_t, int, int, std::int64_t, std::size_t)>(GetProcAddress(kernel, "L-Q3LEjIbgA")); // sceKernelMapDirectMemory
++    const auto left = reinterpret_cast<int(APS5_VABI*)(std::int64_t, std::int64_t, std::size_t, std::int64_t*, std::size_t*)>(GetProcAddress(kernel, "C0f7TJcbfac")); // sceKernelAvailableDirectMemorySize
++    if (size == nullptr || take == nullptr || map == nullptr) return nullptr;
++    constexpr std::size_t PART = 2 << 20;
++    bytes = (bytes + PART - 1) / PART * PART;
++    std::int64_t place = 0;
++    void* at = nullptr;
++    if (left != nullptr) {
++        std::size_t free = 0;
++        left(0, static_cast<std::int64_t>(size()), PART, &place, &free);
++        APS5_LOG_OUT("extra picture: the game leaves %llu MB free outside its pools", static_cast<unsigned long long>(free >> 20));
++    }
++    if (take(0, static_cast<std::int64_t>(size()), bytes, PART, 0, &place) != 0) return nullptr;
++    if (map(&at, bytes, 0x33, 0, place, PART) != 0) return nullptr; // read and written by processor and card, like the game's own
++    return static_cast<std::uint8_t*>(at);
++}
++bool noMemory = false; // then there are no extra pictures
++bool PrepareMemory(std::uint8_t* engine) {
++    static const bool ready = [&] {
++        usualMemory = At<Memory*>(engine, 0x27df48);
++        extraMemory = *usualMemory;
++        extraMemory.first = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, usualMemory->bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++        if (extraMemory.first == nullptr) { noMemory = true; return false; }
++        extraMemory.next = extraMemory.first;
++        extraMemory.end = extraMemory.first + extraMemory.bytes;
++        for (int i = 0; i < 3; ++i) {
++            // in the order of their use: the card may still read the first three, so the next pictures get the new ones
++            cardMemory[i] = At<Memory*>(engine, 0x27df50 + 8 * ((Now3(engine).index + 1 + i) % 3));
++            auto& m = moreCardMemory[i];
++            m = *cardMemory[i];
++            auto* const block = CardMemory(m.bytes);
++            APS5_LOG_OUT("extra picture: engine %llx, memory for the card %llx, %llu bytes", static_cast<unsigned long long>(reinterpret_cast<std::uint64_t>(engine)), static_cast<unsigned long long>(reinterpret_cast<std::uint64_t>(block)), static_cast<unsigned long long>(m.bytes));
++            if (block == nullptr) { noMemory = true; return false; }
++            m.first = m.next = block;
++            m.end = m.first + m.bytes;
++            cardMemory[3 + i] = &m;
++        }
++        cardTurn = 2; // the picture copied last uses this one
++        return true;
++    }();
++    return ready;
++}
++void NextCardMemory(std::uint8_t* engine) { // before each copy
++    if (cardMemory[CARD_MEMORIES - 1] == nullptr) return;
++    const auto next = (Now3(engine).count + 1) % 3;
++    cardTurn = (cardTurn + 1) % CARD_MEMORIES;
++    At<Memory*>(engine, 0x27df50 + 8 * next) = cardMemory[cardTurn];
++}
++
++// Watches normal play, for the log: an extra picture must leave the game as it was, and show Astro and the camera where they will be. Compared
++// are the camera, Astro and in turn a few of all the other objects, all but what the renderer notes in them. ANYPS5_EXTRA_CHECK=0: not compared
++struct Watch {
++    static constexpr std::size_t OBJECTS = 40, OBJECT = 0x260, POSE = 0x1f0, HERO = 0x1100;
++    struct One { std::uint8_t *object, *pose; std::uint8_t is[OBJECT], posed[POSE]; };
++    std::array<One, OBJECTS + 1> objects;
++    std::vector<Matrix> bones;
++    std::array<std::uint8_t, HERO> heroIs{};
++    std::uint8_t* heroWas = nullptr;
++    Matrix view{};
++    std::size_t count = 0, turn = 0, listed = 0;
++    double listedAt = -1e9;         // when the list of objects last changed its length
++    Rigid camera{};                 // as the last extra picture showed it
++    float way[3]{}, part = 0;       // and how far ahead Astro
++    bool cameraShown = false, astroShown = false;
++    double told[3]{-1e9, -1e9, -1e9};
++    Report report{};
++    static bool On() { static const bool on = Setting("ANYPS5_EXTRA_CHECK"); return on; }
++    bool Tell(int kind) { // once a second of each kind
++        const auto now = Now();
++        if (now - told[kind] < 1000) return false;
++        told[kind] = now;
++        return true;
++    }
++    void Before() {
++        count = 0;
++        auto* scene = MainScene();
++        if (!On() || scene == nullptr) return;
++        const SceneLock lock(scene);
++        const auto add = [&](std::uint8_t* object) {
++            auto* pose = object != nullptr ? At<std::uint8_t*>(object, 0x28) : nullptr;
++            if (pose == nullptr) return;
++            auto& o = objects[count++];
++            o.object = object; o.pose = pose;
++            std::memcpy(o.is, object, OBJECT);
++            std::memcpy(o.posed, pose, POSE);
++        };
++        auto **first = At<std::uint8_t**>(scene, 0x68) + 1, **last = At<std::uint8_t**>(scene, 0x70);
++        bones.clear();
++        if (!astro.empty() && Alive(scene, astro[0])) {
++            add(astro[0].at);
++            if (const auto* b = reinterpret_cast<const Matrix*>(bonesOf(astro[0].pose, 8)); b != nullptr) bones.assign(b, b + BoneCount(astro[0].pose));
++        }
++        const auto all = last > first ? static_cast<std::size_t>(last - first) : 0;
++        if (std::exchange(listed, all) != all) listedAt = Now();
++        for (std::size_t i = 0; i < std::min(OBJECTS, all); ++i) add(first[turn++ % all]);
++        if (cameraObject != nullptr) view = At<Matrix>(cameraObject, 0x20);
++        heroWas = astroKnown && rules.curve ? hero : nullptr;
++        if (heroWas != nullptr) std::memcpy(heroIs.data(), heroWas, HERO);
++    }
++    using Own = std::initializer_list<std::pair<std::size_t, std::size_t>>; // what the renderer writes itself: from, bytes
++    void Compare(const char* what, const void* before, const void* now, std::size_t bytes, Own own = {}) {
++        const auto *a = static_cast<const std::uint8_t*>(before), *b = static_cast<const std::uint8_t*>(now);
++        for (std::size_t from = 0;;) { // the parts between them
++            const auto next = std::ranges::find_if(own, [&](const auto& o) { return o.first >= from; });
++            const auto to = next != own.end() ? next->first : bytes;
++            if (std::memcmp(a + from, b + from, to - from) != 0) {
++                while (a[from] == b[from]) ++from;
++                from &= ~std::size_t{3};
++                std::uint32_t x, y;
++                std::memcpy(&x, a + from, 4); std::memcpy(&y, b + from, 4);
++                if (Now() - listedAt < 1000) { // the game's loading threads are still setting up the objects they have added
++                    if (Tell(2)) APS5_LOG_OUT("extra picture: %s changed at the same time, while objects are loaded: +%zx %08x > %08x", what, from, x, y);
++                    return;
++                }
++                ++report.changed;
++                if (Tell(0)) APS5_LOG_OUT("extra picture: it has changed the game: %s +%zx %08x > %08x", what, from, x, y);
++                return;
++            }
++            if (next == own.end()) return;
++            from = next->first + next->second;
++        }
++    }
++    void After() {
++        auto* scene = MainScene();
++        if (count == 0 || scene == nullptr) return;
++        const SceneLock lock(scene);
++        ++report.compared;
++        for (std::size_t i = 0; i < count; ++i) {
++            const auto& o = objects[i];
++            if (!Alive(scene, {o.object, o.pose, At<std::uint8_t*>(objects[i].posed, 0)})) continue; // a loading thread has taken it off
++            Compare(i == 0 && !bones.empty() ? "Astro" : "an object", o.is, o.object, OBJECT, {{0x14, 4}, {0x32, 2}, {0x144, 4}, {0x1b0, 5}}); // users, place in the list, clock, number of the picture, shown (a loading thread sets that)
++            Compare(i == 0 && !bones.empty() ? "Astro's pose" : "a pose", o.posed, o.pose, POSE, {{0x30, 0x10}});
++        }
++        if (!bones.empty()) Compare("Astro's bones", bones.data(), bonesOf(objects[0].pose, 8), bones.size() * sizeof(Matrix));
++        if (cameraObject != nullptr) Compare("the camera", &view, cameraObject + 0x20, sizeof(view));
++        if (heroWas != nullptr) Compare("Astro's movement", heroIs.data(), heroWas, HERO);
++    }
++    void Step() { // the next step is there: were they on the way to it?
++        const auto distance = [](const float (&a)[3], const float (&b)[3]) { float d = 0; for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]); return std::sqrt(d); };
++        float is[3];
++        if (std::exchange(cameraShown, false)) {
++            if (cameraSteps == 0) ++report.cuts;
++            else {
++                for (int i = 0; i < 3; ++i) is[i] = cameraBefore.p[i] + (cameraNow.p[i] - cameraBefore.p[i]) * part;
++                const auto off = distance(camera.p, is);
++                report.cameraOff += off; report.cameraMost = std::max(report.cameraMost, off); ++report.cameras;
++            }
++        }
++        if (std::exchange(astroShown, false) && astroKnown) {
++            for (int i = 0; i < 3; ++i) is[i] = (astroNow[i] - astroBefore[i]) * part;
++            const auto off = distance(way, is);
++            report.astroOff += off; report.astroMost = std::max(report.astroMost, off); ++report.astros;
++            if (off > BESIDE) {
++                ++report.astroFar;
++                if (Tell(1)) APS5_LOG_OUT("extra picture: Astro was shown %.3f m beside his way at %.2f %.2f %.2f, movement %u, on the ground %u", off, astroNow[0], astroNow[1], astroNow[2], rules.mode[0], rules.ground[0]);
++            }
++        }
++        for (int i = 0; i < 3; ++i) report.place[i] = astroNow[i];
++    }
++    static constexpr float BESIDE = 0.06f;
++} watch;
++
++// A step that is not drawn: the renderer does not copy it either, so for the next picture it is as if one step had been twice as long.
++bool leaveOut = false;
++std::atomic<std::int32_t> leftOut{-1}; // the number that this step's picture would have had
++
++// A step is calculated, the renderer has not copied it yet. True: it shall not be copied.
++bool APS5_VABI StepReady(void* scope) {
++    StepPace::Mark(0);
++    copying = true;
++    PrepareTracks();
++    lastPart = following.wanted ? following.part : ahead;
++    auto* scene = MainScene();
++    if (showed && scene != nullptr) { // the motion data must lead from the extra picture to this one
++        for (std::size_t i = 0; i < movedCount; ++i) {
++            auto& m = moved[i];
++            if (!Alive(scene, m.is)) continue;
++            auto* pose = m.is.pose;
++            m.changed = pose[0x1f8];
++            m.handed = !m.drawn.empty();
++            if (m.handed) {
++                m.bones.assign(reinterpret_cast<const Matrix*>(bonesOf(pose, 8)), reinterpret_cast<const Matrix*>(bonesOf(pose, 8)) + m.drawn.size());
++                std::memcpy(bonesOf(pose, 8), m.drawn.data(), m.drawn.size() * sizeof(Matrix));
++            }
++            Game(0x1c275b0, static_cast<void*>(pose));
++        }
++    }
++    if (!std::exchange(showed, false)) ForgetChanged();
++    auto* camera = scene != nullptr ? Camera(scene) : nullptr;
++    if (camera != nullptr) {
++        cameraBefore = cameraNow;
++        cameraNow = Inverse(At<Matrix>(camera, 0x20));
++        cameraSteps = camera == cameraObject ? cameraSteps + 1 : 0;
++        worldSteps = camera == cameraObject ? worldSteps + 1 : 0;
++        cameraObject = camera;
++        float turn[3], away = 0;
++        Turn(cameraBefore, cameraNow, turn);
++        for (int i = 0; i < 3; ++i) away += (cameraNow.p[i] - cameraBefore.p[i]) * (cameraNow.p[i] - cameraBefore.p[i]);
++        if (away > 0.5f * 0.5f || turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2] > 0.3f * 0.3f) cameraSteps = 0; // a cut
++        static int steps = 0;
++        if (std::erase_if(astro, [&](const Object& o) { return !Alive(scene, o); }) != 0 || ++steps % 30 == 0 || astro.empty()) FindAstro(scene);
++        if (!astro.empty()) {
++            std::memcpy(astroBefore, astroNow, sizeof(astroNow));
++            std::memcpy(astroNow, &At<float>(astro[0].at, 0x120), sizeof(astroNow));
++            static std::uint8_t* last = nullptr;
++            astroKnown = last == astro[0].at;
++            last = astro[0].at;
++            float d = 0;
++            for (int i = 0; i < 3; ++i) d += (astroNow[i] - astroBefore[i]) * (astroNow[i] - astroBefore[i]);
++            if (d > 0.6f * 0.6f) astroKnown = false; // put somewhere else
++        }
++        rules.Step();
++        watch.Step();
++        limbs.Step();
++    } else { cameraSteps = 0; worldSteps = 0; astroKnown = false; cameraObject = nullptr; astro.clear(); limbs.Step(); }
++    if (auto* engine = Engine(); engine != nullptr) {
++        if (!leaveOut) NextCardMemory(engine);
++    }
++    Game(0xb7a5c0, static_cast<void*>(scope));
++    if (!std::exchange(leaveOut, false)) return false;
++    leftOut = At<std::int32_t>(App(), 0x58);
++    return true;
++}
++
++// The structure for ray tracing is built anew every eight pictures at most, into three memories in turn (scene object +0x250..0x368, pictures
++// left +0x548). An extra picture uses the one of the normal picture and does not count.
++struct Structure {
++    std::array<std::pair<std::int32_t*, std::int32_t>, 8> left;
++    std::size_t count = 0;
++    void Hold(std::uint8_t* engine) {
++        count = 0;
++        for (auto** s = At<std::uint8_t**>(engine, 0x2660f8); s != At<std::uint8_t**>(engine, 0x266100) && count < left.size(); ++s)
++            if (auto* o = *s != nullptr ? At<std::uint8_t*>(*s, 0xd0) : nullptr; o != nullptr) { auto* n = &At<std::int32_t>(o, 0x548); left[count++] = {n, std::exchange(*n, 2)}; }
++    }
++    void Release() { for (std::size_t i = 0; i < count; ++i) *left[i].first = left[i].second; }
++};
++// The renderer copies cameras and objects of the world, as after each step.
++void Copy(std::uint8_t* app) {
++    std::uint64_t scope[8]{}, result[8]{};
++    Game(0xb7a5c0, static_cast<void*>(scope));
++    Structure structure;
++    structure.Hold(Engine());
++    Game(0x1c32990, At<double>(app, 0x7e0), At<double>(app, 0x808));
++    Game(0x1c32a50, static_cast<int>(app[0x7ea]));
++    Game<void*>(0x1d83f80, static_cast<void*>(result), static_cast<void*>(Engine())); // without the parts that cannot differ from the normal picture's
++    Game(0x1c32f50);
++    structure.Release();
++    Game(0xb7a690, static_cast<void*>(scope));
++}
++
++void MoveObject(std::uint8_t* object, const Matrix& place) {
++    if (movedCount == moved.size()) moved.emplace_back();
++    auto& m = moved[movedCount++];
++    auto* pose = At<std::uint8_t*>(object, 0x28);
++    m.object = object;
++    m.is = Describe(object);
++    m.place = At<Matrix>(object, 0xf0);
++    m.posePlace = At<Matrix>(pose, 0x110);
++    std::memcpy(m.bounds, object + 0x150, 32);
++    std::memcpy(m.poseBounds, pose + 0x150, 32);
++    std::memcpy(m.flags, object + 0x260, 8);
++    std::memcpy(m.poseFlags, pose + 0x1f8, 16);
++    const auto n = BoneCount(pose);
++    const auto save = [&](std::vector<Matrix>& to, const void* from) { to.resize(from != nullptr ? n : 0); if (from != nullptr) std::memcpy(to.data(), from, n * sizeof(Matrix)); };
++    save(m.bones, bonesOf(pose, 8));
++    save(m.before, bonesOf(pose, 0x10));
++    Game(0x1c33f00, static_cast<void*>(&object), static_cast<const void*>(&place));
++}
++
++void PutBack() {
++    PutPointersBack();
++    for (std::size_t i = 0; i < movedCount; ++i) {
++        auto& m = moved[i];
++        auto* pose = At<std::uint8_t*>(m.object, 0x28);
++        At<Matrix>(m.object, 0xf0) = m.place;
++        At<Matrix>(pose, 0x110) = m.posePlace;
++        std::memcpy(m.object + 0x150, m.bounds, 32);
++        std::memcpy(pose + 0x150, m.poseBounds, 32);
++        std::memcpy(m.object + 0x260, m.flags, 8);
++        std::memcpy(pose + 0x1f8, m.poseFlags, 16);
++        m.drawn.resize(m.bones.size());
++        if (!m.bones.empty()) {
++            std::memcpy(m.drawn.data(), bonesOf(pose, 8), m.bones.size() * sizeof(Matrix));
++            std::memcpy(bonesOf(pose, 8), m.bones.data(), m.bones.size() * sizeof(Matrix));
++        }
++        if (!m.before.empty()) std::memcpy(bonesOf(pose, 0x10), m.before.data(), m.before.size() * sizeof(Matrix));
++    }
++}
++
++struct Waiting { std::int32_t number, normal; } waiting{};
++std::atomic<bool> drawnAlone = false;
++// The words of the renderer that copying sets and drawing reads, apart from the lists (found with ANYPS5_STEP_MAP mode 5): each of two
++// pictures that are copied before they are drawn has its own values.
++struct Shared {
++    struct Part { std::uint8_t* at; std::uint32_t bytes; std::uint8_t kept[0x200]; };
++    std::array<Part, 16> parts;
++    std::size_t count = 0;
++    void Add(std::uint8_t* at, std::uint32_t bytes) { if (count < parts.size()) parts[count++] = {at, bytes, {}}; }
++    void Collect(std::uint8_t* engine) {
++        count = 0;
++        Add(engine + 0x265f40, sizeof(Current));
++        Add(engine + 0x27dee0, 8);
++        for (auto** s = At<std::uint8_t**>(engine, 0x2660f8); s != At<std::uint8_t**>(engine, 0x266100); ++s) {
++            auto* o = *s != nullptr ? At<std::uint8_t*>(*s, 0xd0) : nullptr;
++            if (o == nullptr) continue;
++            Add(o + 0x370, 0x508 - 0x370); // its matrices
++            Add(o + 0x520, 0x560 - 0x520); // its counters
++        }
++    }
++    void Keep() { for (std::size_t i = 0; i < count; ++i) std::memcpy(parts[i].kept, parts[i].at, parts[i].bytes); }
++    void Switch() { // kept and present values change places
++        std::uint8_t now[0x200];
++        for (std::size_t i = 0; i < count; ++i) {
++            auto& p = parts[i];
++            std::memcpy(now, p.at, p.bytes);
++            std::memcpy(p.at, p.kept, p.bytes);
++            std::memcpy(p.kept, now, p.bytes);
++        }
++    }
++} shared;
++std::atomic<bool> pending{false};
++
++// Moves the camera and Astro to the moment of the extra picture.
++struct Kept { bool camera; Matrix view; };
++Kept Predict(float part) {
++    watch.Before();
++    movedCount = 0;
++    Kept k{cameraObject != nullptr && cameraSteps > 0, {}};
++    if (cameraObject != nullptr) k.view = At<Matrix>(cameraObject, 0x20);
++    if (k.camera) {
++        auto next = cameraNow;
++        float turn[3];
++        Turn(cameraBefore, cameraNow, turn);
++        TurnBy(next, turn, part);
++        for (int i = 0; i < 3; ++i) next.p[i] += (cameraNow.p[i] - cameraBefore.p[i]) * part;
++        rules.Ahead(part);
++        if (rules.next.camera) TurnCamera(next, rules.next.turn);
++        PutInverse(At<Matrix>(cameraObject, 0x20), next);
++        watch.camera = next;
++        watch.cameraShown = part > 0;
++        watch.part = part;
++        watch.astroShown = part > 0 && rules.next.astro && astroKnown;
++        std::memcpy(watch.way, rules.next.way, sizeof(watch.way));
++    }
++    othersNow = Others() && part != 0 && cameraSteps > 0;
++    if (othersNow && k.camera && rules.next.astro) PutAstro(rules.next.way, part);
++    if (!Others() && astroKnown && cameraSteps > 0) {
++        for (const auto& o : astro) {
++            auto* object = o.at;
++            auto place = At<Matrix>(object, 0xf0);
++            for (int i = 0; i < 3; ++i) place.m[3][i] += (astroNow[i] - astroBefore[i]) * part;
++            MoveObject(object, place);
++        }
++    }
++    return k;
++}
++void Restore(const Kept& k, float part) {
++    if (cameraObject != nullptr) At<Matrix>(cameraObject, 0x20) = k.view;
++    PutBack();
++    watch.After();
++    showed = true;
++    if (part != 0) ForgetChanged();
++}
++
++// The normal picture is copied and nobody draws yet: the extra one now, so that the next step can start while both are drawn.
++bool CopyFollowing(std::uint8_t* app) {
++    auto* engine = Engine();
++    if (!PrepareMemory(engine)) return false;
++    shared.Collect(engine);
++    shared.Keep();
++    const auto kept = Predict(following.part);
++    const auto usual = std::exchange(rendererStep, following.seconds);
++    NextCardMemory(engine);
++    waiting.normal = At<std::int32_t>(app, 0x58);
++    waiting.number = ++At<std::int32_t>(app, 0x58);
++    At<Memory*>(engine, 0x27df48) = &extraMemory;
++    extraNow = true;
++    Copy(app);
++    extraNow = false;
++    At<Memory*>(engine, 0x27df48) = usualMemory;
++    rendererStep = usual;
++    shared.Switch(); // the normal picture's values are back
++    Restore(kept, following.part);
++    pending.store(true);
++    return true;
++}
++
++// Releases what the game has given up a few pictures ago. Only real pictures count: a picture that is copied may not be drawn yet.
++void APS5_VABI ReleaseOld(void* lists) {
++    if (!extraNow) Game(0x1df8c90, lists);
++}
++
++// The end of the copying after a step.
++void APS5_VABI CopyDone(void* scope) {
++    Game(0xb7a690, scope);
++    StepPace::Mark(1);
++    copying = false;
++    if (auto* scene = MainScene(); scene != nullptr) for (std::size_t i = 0; i < movedCount; ++i) { // hidden, the renderer has not taken its pose: as if nothing had been handed over
++        auto& m = moved[i];
++        if (!std::exchange(m.handed, false) || !Alive(scene, m.is) || m.is.pose[0x1f8] == 0) continue;
++        std::memcpy(bonesOf(m.is.pose, 8), m.bones.data(), m.bones.size() * sizeof(Matrix));
++        m.is.pose[0x1f8] = m.changed;
++    }
++    if (!std::exchange(following.wanted, false)) return;
++    if (!StepPace::ExtraInTime()) { followed = false; return; }
++    if (!CopyFollowing(App())) { followed = false; return; }
++    StepPace::Mark(2);
++}
++
++// On the drawing thread: the world and the picture's surface, then the extra picture that waits.
++void* APS5_VABI DrawWorld(void* result, std::uint8_t* app) {
++    if (At<std::int32_t>(app, 0x5c) == leftOut.load()) { At<std::uint32_t>(result, 0) = 0; return result; }
++    const bool alone = drawnAlone.exchange(false); // an extra picture that started on its own
++    auto* r = Game<void*>(0x1855ff0, result, static_cast<void*>(app));
++    StepPace::Mark(alone ? 4 : 3);
++    if (!pending.exchange(false)) return r;
++    shared.Switch();
++    At<std::int32_t>(app, 0x5c) = waiting.number;
++    // What the step has drawn on the two 2D lists of the normal picture belongs to the extra one as well. Each kind has four lists, and the
++    // one with the extra picture's number is free: no step uses it.
++    auto* lists = reinterpret_cast<void**>(image + 0x42eaec0);
++    void* own[2];
++    for (int kind = 0; kind < 2; ++kind) own[kind] = std::exchange(lists[kind * 4 + (waiting.number & 3)], lists[kind * 4 + (waiting.normal & 3)]);
++    r = Game<void*>(0x1855ff0, result, static_cast<void*>(app));
++    for (int kind = 0; kind < 2; ++kind) lists[kind * 4 + (waiting.number & 3)] = own[kind];
++    StepPace::Mark(4);
++    return r;
++}
++}
++
++void Draw(void* application, float part, double seconds) {
++    if (part < 0) part = ahead;
++    const auto usual = std::exchange(rendererStep, seconds);
++    auto* app = static_cast<std::uint8_t*>(application);
++    const auto* state = &At<const volatile std::uint32_t>(app, 0x168);
++    while (*state != 2) _mm_pause();
++    PrepareMemory(Engine()); // the pictures share the poses, so the card reads that memory for one picture longer
++    const auto kept = Predict(part);
++    std::uint64_t result[2]{}; // under the game's lock, or the thread that draws misses the signal
++    const auto signal = [&](std::uint32_t rva, int offset) { Game<void*>(rva, static_cast<void*>(result), static_cast<void*>(app + offset)); };
++    signal(0x1b4cb90, 0x130);
++    const auto number = ++At<std::int32_t>(app, 0x58);
++    Game(0x186fa60, 0, number);
++    Game(0x186fa60, 1, number);
++    At<std::int32_t>(app, 0x5c) = number;
++    extraNow = true;
++    NextCardMemory(Engine());
++    Copy(app);
++    extraNow = false;
++    Restore(kept, part);
++    rendererStep = usual;
++    StepPace::Mark(2);
++    drawnAlone.store(true);
++    std::atomic_ref(At<std::uint32_t>(app, 0x168)).store(1);
++    signal(0x1b4bc60, 0x158);
++    signal(0x1b4ce40, 0x130);
++}
++
++void PictureTime(double seconds) { rendererStep = seconds; }
++bool Follow(float part, double seconds) {
++    if (MainScene() == nullptr) return false;
++    following = {true, part < 0 ? ahead : part, seconds};
++    followed = true;
++    return true;
++}
++bool Followed() { return followed; }
++Report Take() { return std::exchange(watch.report, {}); }
++void LeaveOut() { leaveOut = true; }
++
++bool Install(std::uint8_t* base) {
++    image = base;
++    extraPictureBehindCopy = image + 0x1853270;
++    rendererStep = 1.0 / 120;
++    // The jumps go to the unused end of the last page of a section the program was built with; nothing else near the code is free.
++    const auto* header = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
++    std::uint8_t* jumps = nullptr;
++    for (const auto* s = IMAGE_FIRST_SECTION(header); s != IMAGE_FIRST_SECTION(header) + header->FileHeader.NumberOfSections; ++s) {
++        if (std::memcmp(s->Name, ".gtcode", 8) != 0) continue;
++        const auto end = s->VirtualAddress + s->Misc.VirtualSize;
++        const auto at = (end + 15) & ~15u;
++        if (((at - 1) ^ (at + 127)) >> 12 == 0 && std::all_of(image + at, image + at + 128, [](std::uint8_t b) { return b == 0; })) jumps = image + at;
++    }
++    DWORD access = 0;
++    if (jumps == nullptr || !VirtualProtect(jumps, 128, PAGE_EXECUTE_READWRITE, &access)) { APS5_LOG_OUT("extra picture: %s", "no room for the jumps"); return false; }
++    struct Call { std::uint32_t at, expected; const void* with; };
++    const Call calls[] = {
++        {0xed0611, 0xed1f90, reinterpret_cast<const void*>(&HeroMoves)},
++        {0x1853239, 0xb7a5c0, reinterpret_cast<const void*>(&ExtraPictureStepCall)},
++        {0x1d8408f, 0x1df8c90, reinterpret_cast<const void*>(&ReleaseOld)},
++        {0x1853273, 0xb7a690, reinterpret_cast<const void*>(&CopyDone)},
++        {0x1855f71, 0x1855ff0, reinterpret_cast<const void*>(&DrawWorld)},
++        {0x1df5f02, 0x1c27620, reinterpret_cast<const void*>(&TakePose)},
++        {0x1c287f7, 0x1c27620, reinterpret_cast<const void*>(&TakePose)},
++        {0x1d840c5, 0x1b5b930, reinterpret_cast<const void*>(&RendererStep)},
++    };
++    const auto lead = [&](const Call& c, bool change) {
++        const auto [at, expected, with] = c;
++        auto* call = image + at;
++        std::int32_t to = 0;
++        std::memcpy(&to, call + 1, 4);
++        if (call[0] != 0xe8 || call + 5 + to != image + expected) {
++            APS5_LOG_OUT("extra picture: at %x there is %02x leading to %llx", at, call[0], static_cast<unsigned long long>(call + 5 + to - image));
++            return false;
++        }
++        if (!change) return true;
++        constexpr std::uint8_t jump[] = {0xff, 0x25, 0, 0, 0, 0};
++        std::memcpy(jumps, jump, sizeof(jump));
++        std::memcpy(jumps + sizeof(jump), &with, 8);
++        to = static_cast<std::int32_t>(jumps - (call + 5));
++        DWORD before = 0;
++        if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &before)) return false;
++        std::memcpy(call + 1, &to, 4);
++        VirtualProtect(call, 5, before, &before);
++        FlushInstructionCache(GetCurrentProcess(), call, 5);
++        jumps += 16;
++        return true;
++    };
++    // Nothing is changed unless every place is as expected
++    return std::all_of(std::begin(calls), std::end(calls), [&](const Call& c) { return lead(c, false); }) && std::all_of(std::begin(calls), std::end(calls), [&](const Call& c) { return lead(c, true); });
++}
++}
++#endif
++
++bool APS5_VABI ExtraPictureStep(void* scope) { return ExtraPicture::StepReady(scope); }
++int ExtraPicture::World() { return noMemory ? -1 : worldSteps.load(); }
+diff --git a/core/libs/prx/libc/src/GuestStacks.cpp b/core/libs/prx/libc/src/GuestStacks.cpp
+index 34e8a4b03aff0f68497b57adbe33ba158b8bd077..7490b7f75a48aebd978a9c85826ba32513131b2f 100644
+--- a/core/libs/prx/libc/src/GuestStacks.cpp
++++ b/core/libs/prx/libc/src/GuestStacks.cpp
+@@ -1,8 +1,10 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch,
++// 0028-120-fps-extra-pictures.patch (2026-12-25).
+ #include "prx/libc/include/GuestStacks.hpp"
+ #include "prx/libc/include/DrawLists.hpp"
+ #include "prx/libc/include/FrameHeaps.hpp"
+ #include "prx/libc/include/FrameStep.hpp"
++#include "prx/libc/include/PictureSteps.hpp"
+ #include "prx/libc/include/JobThreads.hpp"
+ #include "prx/libc/include/PairSearch.hpp"
+ #include "prx/libc/include/Reciprocals.hpp"
+@@ -155,6 +157,7 @@ void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
+     QuickenPairSearch_nid_no_patch();
+     QuickenDrawLists_nid_no_patch();
+     ShortenFrameStep_nid_no_patch();
++    StartPictureSteps_nid_no_patch();
+     RestoreReciprocals_nid_no_patch(); // last: the others recognize functions by their bytes
+ #endif
+     if (entry == nullptr) throw std::invalid_argument("Guest main stack requires an entry point");
+diff --git a/core/libs/prx/libc/src/PictureSteps.cpp b/core/libs/prx/libc/src/PictureSteps.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..be7ec69b70ca8863fca29676d352b254625e18f1
+--- /dev/null
++++ b/core/libs/prx/libc/src/PictureSteps.cpp
+@@ -0,0 +1,94 @@
++#include "prx/libc/include/PictureSteps.hpp"
++
++#ifdef _WIN32
++#include <windows.h>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <utility>
++
++#include "prx/libc/include/ExtraPicture.hpp"
++#include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/StepPace.hpp"
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++
++// The game always calculates steps of exactly 1/60 s, as on the console, and nothing in it knows that there are more pictures. Between two
++// steps an extra picture shows where everything is on its way to (ExtraPicture), and each step starts as late as its picture allows (StepPace).
++// A computer without the time for 120 pictures a second shows fewer; the steps stay the same, so the game never runs faster or slower.
++namespace {
++
++constexpr double STEP = 1.0 / 60, BETWEEN = 1.0 / 120;
++constexpr int FIRST = 5; // so many steps after the camera is there: before that nobody knows where anything is going
++std::uint8_t* image = nullptr;
++using FrameFunction = void (APS5_VABI*)(void*);
++FrameFunction gameFrame = nullptr;
++
++// The game's step length comes from a patch that measures the time since the last step and keeps it between 1/120 and 1/30 s. Every step
++// is 1/60 s here, and nothing may see the measured time, not even for a moment: both limits become 1/60 s.
++bool ExactSteps(bool change) {
++    auto* cave = image + 0x1f46b00;
++    constexpr std::uint8_t least[] = {0xb9, 0x8d, 0x20, 0, 0}, most[] = {0xb9, 0x35, 0x82, 0, 0};
++    if (std::memcmp(cave + 30, least, 5) != 0 || std::memcmp(cave + 42, most, 5) != 0) return false;
++    if (!change) return true;
++    constexpr std::uint32_t us = 16667;
++    DWORD before = 0;
++    if (!VirtualProtect(cave, 91, PAGE_EXECUTE_READWRITE, &before)) return false;
++    std::memcpy(cave + 31, &us, 4);
++    std::memcpy(cave + 43, &us, 4);
++    VirtualProtect(cave, 91, before, &before);
++    FlushInstructionCache(GetCurrentProcess(), cave, 91);
++    return true;
++}
++
++// What the last minute was like, for the log of normal play
++void Tell() {
++    const auto n = StepPace::Take();
++    const auto e = ExtraPicture::Take();
++    const auto each = [](double sum, int of) { return of != 0 ? sum / of : 0.0; };
++    APS5_LOG_OUT("extra pictures: %d steps every %.2f ms, %d pictures, %d late, %d over 4 ms; extra ones: %d on their own, %d left out, %d not shown, share %.2f; starts moved %d times", n.steps, n.apart, n.pictures, n.late, n.veryLate, n.waiting, n.skipped, n.dropped, n.share, n.shortened);
++    APS5_LOG_OUT("extra pictures: a step waits %.2f ms and needs %.2f (%.2f to %.2f), input read %.2f ms before; calculated %.2f, copied %.2f %.2f, drawn %.2f %.2f, finished %.2f %.2f ms after its start", n.waited, n.needed, n.least, n.most, n.inputAge, n.stage[0], n.stage[1], n.stage[2], n.stage[3], n.stage[4], n.stage[5], n.stage[6]);
++    APS5_LOG_OUT("extra pictures: %d compared, %d changes; Astro beside his way %.4f m on average, %.3f at most, %d times far; camera %.4f and %.3f m, %d cuts; Astro at %.2f %.2f %.2f", e.compared, e.changed, each(e.astroOff, e.astros), static_cast<double>(e.astroMost), e.astroFar, each(e.cameraOff, e.cameras), static_cast<double>(e.cameraMost), e.cuts, static_cast<double>(e.place[0]), static_cast<double>(e.place[1]), static_cast<double>(e.place[2]));
++}
++
++void APS5_VABI Frame(void* app) {
++    static bool shown = false;  // the step before had an extra picture, which has moved the effects on by its part already
++    static double unseen = 0;   // the time of steps without a picture
++    constexpr int first = FIRST;
++    const auto number = [&] { return static_cast<std::int64_t>(*reinterpret_cast<const std::uint32_t*>(static_cast<std::uint8_t*>(app) + 0x58)); };
++    *reinterpret_cast<float*>(image + 0x2731280) = 1.0f / 60.0f;
++    const int pictures = ExtraPicture::World() >= first ? StepPace::Pictures() : 1;
++    const bool waits = pictures == 2 && StepPace::ExtraCanWait(); // it starts on its own, with newer input
++    const bool follows = pictures == 2 && !waits && ExtraPicture::Follow(-1, BETWEEN);
++    unseen += shown ? STEP - BETWEEN : STEP;
++    if (pictures == 0) ExtraPicture::LeaveOut();
++    else ExtraPicture::PictureTime(std::exchange(unseen, 0));
++    StepPace::BeforeStep(number() + 1, 2, follows, pictures == 0);
++    gameFrame(app);
++    shown = follows && ExtraPicture::Followed();
++    if (waits && StepPace::BeforeExtra(number() + 1)) {
++        ExtraPicture::Draw(app, -1, BETWEEN);
++        shown = true;
++    }
++    constexpr int often = 3600;
++    static int steps = 0;
++    if (++steps % often == 0) Tell();
++}
++
++}
++
++void StartPictureSteps_nid_no_patch() {
++    const char* on = std::getenv("ANYPS5_EXTRA_PICTURES");
++    if (on == nullptr || std::atoi(on) == 0) return;
++    image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
++    auto* frame = image + 0x1852eb0;
++    constexpr std::uint8_t START[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
++    if (std::memcmp(frame, START, sizeof(START)) != 0 || !ExactSteps(false)) { APS5_LOG_OUT("extra pictures: %s", "off, this is not the program they were made for"); return; }
++    gameFrame = reinterpret_cast<FrameFunction>(GameProgram::CallOriginal_nid_no_patch(frame, sizeof(START)));
++    if (gameFrame == nullptr || !ExtraPicture::Install(image)) { APS5_LOG_OUT("extra pictures: %s", "off, the game's code is not as expected"); return; }
++    if (!GameProgram::Replace_nid_no_patch(frame, reinterpret_cast<const void*>(&Frame)) || !ExactSteps(true)) throw std::runtime_error("extra pictures: the game's code could not be changed");
++    APS5_LOG_OUT("extra pictures: %s", "on, steps of exactly 1/60 s");
++}
++
++#endif
+diff --git a/core/libs/prx/libc/src/StepPace.cpp b/core/libs/prx/libc/src/StepPace.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa55bf1085187971796dd0d426f7c0f8ac6cc417
+--- /dev/null
++++ b/core/libs/prx/libc/src/StepPace.cpp
+@@ -0,0 +1,426 @@
++#include "prx/libc/include/StepPace.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <mutex>
++#include <utility>
++
++#include "prx/libc/include/general/LogMacros.hpp"
++#include "prx/libc/include/PreciseWait.hpp"
++
++namespace {
++
++std::int64_t Now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++
++std::mutex mutex;
++std::uint64_t tick = 0, takenTick = 0;    // the screen's last tick, the one that took a picture
++std::int64_t tickTime = 0, tickLength = 0;
++std::int64_t taken = 0;                   // the last picture that went to the screen
++std::uint32_t every = 1;                  // ticks from one picture to the next
++struct Step { std::int64_t picture = -1, start = 0, due = 0, extraStart = 0; std::array<std::int64_t, 5> marks{}; std::int64_t slot = 0; int slots = 1; bool none = false; };
++std::array<Step, 32> steps;
++std::size_t next = 0;
++constexpr std::size_t REMEMBERED = 120;
++std::array<std::int64_t, REMEMBERED> needed{}; // of the last steps: from the start until the picture was finished
++std::size_t noted = 0;
++std::array<std::int64_t, REMEMBERED> neededExtra{}, neededBehind{}, drawnAfter{}, between{}; // the same of an extra picture on its own, and of one behind the normal picture; when a step's normal picture was drawn; from step to step
++std::size_t notedExtra = 0, notedBehind = 0, notedDrawn = 0;
++std::atomic<std::int64_t (*)(std::int64_t)> refresh{nullptr};
++constexpr std::int64_t ASK_AHEAD = 150'000; // an extra picture asks for newer input this long before it needs it
++std::int64_t askedAt = 0;
++std::atomic<bool (*)(PadControls*, PadControls*)> peek{nullptr};
++StepPace::Notes notes{};
++std::array<int, 7> counts{};
++
++// A picture goes to the screen as soon as its commands are on their way, but the card is not done with it then. What counts is the time
++// after that: pictures shall be finished at their moments, and only so the card's work can be seen. ANYPS5_STEP_PACE_DONE=0: the time before
++bool ByCard() {
++    static const bool on = [] { const char* text = std::getenv("ANYPS5_STEP_PACE_DONE"); return text == nullptr || text[0] != '0'; }();
++    return on;
++}
++
++std::int64_t Reserve() { // the card needs no more time after the real end of a picture
++    static const std::int64_t reserve = [] { const char* text = std::getenv("ANYPS5_STEP_PACE_RESERVE"); return text != nullptr ? std::atoll(text) * 1000 : ByCard() ? 300'000 : 1'000'000; }();
++    return reserve;
++}
++
++// The longest of the last times. A single hiccup must not count: it would make all steps of the next two seconds start so early that
++// finished pictures wait in line. So at most half more than usual is kept free (ANYPS5_STEP_PACE_CAP=0: no limit).
++std::int64_t Most(std::array<std::int64_t, REMEMBERED> of, std::size_t times) {
++    static const bool cap = [] { const char* text = std::getenv("ANYPS5_STEP_PACE_CAP"); return text == nullptr || text[0] != '0'; }();
++    const auto count = static_cast<std::ptrdiff_t>(std::min(times, REMEMBERED));
++    if (count == 0) return 0;
++    const auto most = *std::max_element(of.begin(), of.begin() + count);
++    if (!cap) return most;
++    // What the last few took again and again is no hiccup: when a scene gets heavier within half a second, the starts move at once
++    // (ANYPS5_STEP_PACE_SOON=0: only the limit above)
++    static const bool soon = [] { const char* text = std::getenv("ANYPS5_STEP_PACE_SOON"); return text == nullptr || text[0] != '0'; }();
++    std::int64_t again = 0;
++    if (soon && count >= 8) {
++        std::array<std::int64_t, 8> last;
++        for (std::size_t i = 0; i < last.size(); ++i) last[i] = of[(times - 1 - i) % REMEMBERED];
++        std::nth_element(last.begin(), last.begin() + 2, last.end(), std::greater<>());
++        again = last[2] + last[2] / 20;
++    }
++    std::nth_element(of.begin(), of.begin() + count / 2, of.begin() + count);
++    return std::max(std::min(most, of[static_cast<std::size_t>(count / 2)] * 3 / 2), again);
++}
++std::int64_t Needed() { return Most(needed, noted); }
++std::int64_t NeededExtra() { return notedExtra < 10 ? Needed() : Most(neededExtra, notedExtra); }
++// From a step's start until its extra picture is late, if that one is copied right behind the normal picture
++std::int64_t NeededBehind() { return std::max(Needed(), Most(neededBehind, notedBehind)); }
++constexpr std::int64_t COPYING = 2'000'000;
++// After a hiccup or a level's start finished pictures can wait in line for the screen. The card then waits for a free picture, that counts
++// as time needed, the next steps start early again, and the line never gets shorter. When not one of the last pictures was finished close to
++// its moment, the times are therefore corrected by what all of them were early. ANYPS5_STEP_PACE_LINE=0: they stay as they are
++constexpr std::int64_t EARLY = 6'000'000, LEFT = 2'000'000;
++constexpr int WATCHED = 24;
++std::int64_t leastEarly = 0;
++int watched = 0;
++void Shorten(std::int64_t early) {
++    static const bool on = [] { const char* text = std::getenv("ANYPS5_STEP_PACE_LINE"); return text == nullptr || text[0] != '0'; }();
++    if (!on) return;
++    leastEarly = watched == 0 ? early : std::min(leastEarly, early);
++    if (leastEarly < EARLY) { watched = 0; return; }
++    if (++watched < WATCHED) return;
++    watched = -8; // the steps that have started already come first
++    ++notes.shortened;
++    for (auto* times : {&needed, &neededExtra, &neededBehind}) for (auto& time : *times) time = std::max(time - leastEarly + LEFT, std::min<std::int64_t>(time, 1'000'000));
++}
++
++// Which steps get an extra picture. Normally all of them. When pictures come late again and again, the computer does not manage 120: then
++// only so many steps get one as there is time for, and every picture still comes at its own moment. ANYPS5_EXTRA_FIT=0: all steps, always
++struct Load { // how long the last pictures kept one part of the computer busy
++    std::array<std::int64_t, 30> times{};
++    std::size_t count = 0;
++    void Add(std::int64_t time) { if (time > 0) times[count++ % times.size()] = time; }
++    std::int64_t Middle() const {
++        auto sorted = times;
++        const auto n = static_cast<std::ptrdiff_t>(std::min(count, sorted.size()));
++        if (n == 0) return 0;
++        std::nth_element(sorted.begin(), sorted.begin() + n / 2, sorted.begin() + n);
++        return sorted[static_cast<std::size_t>(n / 2)];
++    }
++};
++Load mainNormal, mainExtra, drawNormal, drawExtra, cardNormal, cardExtra, behindWhole, normalWhole, screen;
++std::int64_t lastReady = 0;
++constexpr std::int64_t LATE = 2'000'000, VERY_LATE = 4'000'000, MOST_WAITING = 6'000'000; // pictures may wait in line this long for the sake of more of them
++constexpr std::int64_t SCREEN_WAITS = 4'000'000; // with VSync the window takes no picture before the screen has shown the last ones
++double share = 1, saved = 1, trouble = 0;       // share: of the steps with an extra picture; below 0: of those with none at all
++bool lateNow = false;
++int since = 0, calm = 30, good = 0;
++bool Fitting() {
++    static const bool on = [] { const char* text = std::getenv("ANYPS5_EXTRA_FIT"); return (text == nullptr || text[0] != '0') && StepPace::On(); }();
++    return on;
++}
++// The part of the steps there is time to draw an extra picture for; below 0: the part that must do without any. ANYPS5_STEP_SKIP=0: every step
++// is drawn, and the game gets slower than it should when there is no time for that. More: is there room for more pictures than now? Below 60
++// a try that fails costs the game speed, so that needs a tenth more time than the pictures take
++double Room(bool more = false) {
++    static const bool skip = [] { const char* text = std::getenv("ANYPS5_STEP_SKIP"); return text == nullptr || text[0] != '0'; }();
++    const auto length = static_cast<double>(2 * every * tickLength) * 0.97;
++    double room = 1, least = 1;
++    const auto now = [](const Load& normal, const Load& extra) { return static_cast<double>(std::min(normal.Middle(), extra.Middle())); }; // without extra pictures their own times are old
++    for (const auto& [normal, extra] : {std::pair{&mainNormal, &mainExtra}, std::pair{&drawNormal, &drawExtra}, std::pair{&cardNormal, &cardExtra}})
++        if (extra->count != 0) room = std::min(room, (length - static_cast<double>(normal->Middle())) / now(*normal, *extra));
++    if (cardExtra.count != 0 && static_cast<double>(cardNormal.Middle()) + now(cardNormal, cardExtra) - length > static_cast<double>(MOST_WAITING)) room = 0;
++    // A step that is not drawn helps the drawing thread and the card only
++    for (const auto* part : {&drawNormal, &cardNormal}) if (const auto one = static_cast<double>(part->Middle()) * (more ? 1.1 : 1); one > length) least = std::min(least, length / one - 1);
++    if (const auto one = screen.Middle(); one > SCREEN_WAITS) {
++        const auto pictures = static_cast<double>(2 * every * tickLength) * 1.01 / static_cast<double>(one) - 1;
++        (pictures < 0 ? least : room) = std::min(pictures < 0 ? least : room, pictures);
++    }
++    if (least < 0) return skip ? least : 0;
++    return std::max(room, 0.0);
++}
++// Only parts that give a short pattern repeated evenly: 20, 30, 40, 45, 60, 75, 80, 90, 100, 105 or 120 pictures a second
++double Even(double part) {
++    double best = -2.0 / 3;
++    for (const double even : {-1.0 / 2, -1.0 / 3, -1.0 / 4, 0.0, 1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4, 1.0}) if (even <= part + 0.001) best = even;
++    return best;
++}
++// On a computer that is much too slow every picture waits for the ones before it, so the whole row of pictures moves back and none of them
++// counts as late. The steps then start further and further apart
++bool TooSlow() {
++    if (next < 2) return false;
++    const auto apart = steps[(next - 1) % steps.size()].start - steps[(next - 2) % steps.size()].start;
++    return apart > 2 * every * tickLength + 1'500'000 && Room() < 1;
++}
++// The place of a picture in the row of screen pictures. Pictures count on without a gap, places leave one where an extra picture is missing
++std::int64_t Slot(std::int64_t picture) {
++    if (next == 0) return picture;
++    for (std::size_t i = 0; i < std::min(next, steps.size()); ++i)
++        if (const auto& s = steps[(next - 1 - i) % steps.size()]; s.picture <= picture) return s.slot + picture - s.picture;
++    const auto& first = steps[next > steps.size() ? next % steps.size() : 0];
++    return first.slot + picture - first.picture;
++}
++// When a picture goes to the screen; 0: nobody knows
++std::int64_t Due(std::int64_t picture, std::int64_t slot) {
++    if (tickLength == 0 || taken == 0 || noted < 10 || picture <= taken || picture - taken >= 16) return 0;
++    const auto due = takenTick + static_cast<std::uint64_t>(slot - Slot(taken)) * every;
++    return tickTime + (static_cast<std::int64_t>(due) - static_cast<std::int64_t>(tick)) * tickLength;
++}
++
++}
++
++bool StepPace::On() {
++    static const bool on = [] { const char* text = std::getenv("ANYPS5_STEP_PACE"); return text == nullptr || std::atoi(text) != 0; }();
++    return on;
++}
++
++void StepPace::BeforeStep(std::int64_t picture, int slots, bool behind, bool none) {
++    const auto now = Now();
++    std::int64_t until = now, slot = picture;
++    {
++        std::lock_guard lock(mutex);
++        if (next != 0) { const auto& last = steps[(next - 1) % steps.size()]; slot = last.slot + std::max<std::int64_t>(last.slots, picture - last.picture); }
++        if (const auto time = On() ? Due(picture, slot) : 0; time != 0) until = std::clamp(time - (behind ? NeededBehind() : Needed()) - Reserve(), now, now + 100'000'000);
++    }
++    if (until > now) PreciseSleepUs(static_cast<unsigned long long>((until - now) / 1000));
++    if (On()) if (const auto read = refresh.load(); read != nullptr) {
++        const auto at = read(500'000);
++        std::lock_guard lock(mutex);
++        notes.inputAge += static_cast<double>(Now() - at) / 1e6;
++    }
++    const auto started = Now();
++    std::lock_guard lock(mutex);
++    if (next != 0) {
++        const auto& last = steps[(next - 1) % steps.size()];
++        between[(next - 1) % REMEMBERED] = started - last.start;
++        notes.apart += static_cast<double>(std::max(until, now) - last.start) / 1e6;
++        if (last.marks[1] != 0 && !last.none) mainNormal.Add(last.marks[1] - last.start);
++        if (last.marks[2] != 0) mainExtra.Add(last.marks[2] - (last.extraStart != 0 ? last.extraStart : last.marks[1]));
++    }
++    steps[next++ % steps.size()] = {picture, until > now ? until : now, until > now ? started - until : 0, 0, {}, slot, slots, none};
++    ++notes.steps;
++    notes.waited += static_cast<double>(until - now) / 1e6;
++}
++
++bool StepPace::ExtraCanWait() {
++    static const bool allowed = [] { const char* text = std::getenv("ANYPS5_EXTRA_LATE"); return text == nullptr || text[0] != '0'; }();
++    if (!allowed || !On()) return false;
++    std::lock_guard lock(mutex);
++    if (tickLength == 0 || taken == 0 || noted < 30 || next < 31 || notedDrawn < 30) return false;
++    const auto length = every * tickLength;
++    std::array<std::int64_t, 30> periods;
++    for (std::size_t i = 0; i < periods.size(); ++i) periods[i] = between[(next - 2 - i) % REMEMBERED];
++    std::nth_element(periods.begin(), periods.begin() + 15, periods.end());
++    if (periods[15] > 2 * length + length / 10) return false; // the game does not keep up
++    // Its copy has to be done when the next step starts, and there is nothing to win before the normal picture is drawn
++    return std::min(Needed() + length - NeededExtra(), 2 * length - COPYING) >= Most(drawnAfter, notedDrawn);
++}
++
++int StepPace::Pictures() {
++    const auto ms = [](const Load& of) { return static_cast<double>(of.Middle()) / 1e6; };
++    int told = 0;
++    std::unique_lock lock(mutex);
++    const auto before = share;
++    {
++        if (!Fitting() || tickLength == 0 || next < 60) return 2;
++        const bool bad = std::exchange(lateNow, false) || TooSlow();
++        trouble = trouble * 0.9 + (bad ? 1 : 0);
++        ++since;
++        if (trouble > 3.5 && (share >= 1 || since >= 20)) {
++            const auto room = Room();
++            // If the reason is none of the known ones, less and less extra pictures until it goes well
++            share = Even(share > 0 && room >= 0 ? std::clamp(std::min(room, share - 0.01), 0.0, 1.0) : std::min(room, share));
++            calm = std::min(calm * 2, 600);
++            trouble = 0;
++            since = good = 0;
++        } else if (share < 1 && since >= calm && trouble < 0.5) {
++            if (const auto room = Even(Room(true)); room > share) { share = room; since = 0; }
++        } else if (share >= 1 && ++good > 600) calm = 30;
++        if (share < 1) ++notes.limited;
++        notes.share += share;
++        if (share != before) told = static_cast<int>(60 * (1 + share) + 0.5);
++    }
++    int pictures = 2;
++    if (share < 1) {
++        saved += share < 0 ? 1 + share : share;
++        const bool turn = saved >= 0.999;
++        if (turn) saved = std::max(saved - 1, 0.0);
++        pictures = share < 0 ? (turn ? 1 : 0) : turn ? 2 : 1;
++    }
++    std::array<double, 7> times{};
++    if (told != 0) times = {ms(mainNormal), ms(mainExtra), ms(drawNormal), ms(drawExtra), ms(cardNormal), ms(cardExtra), ms(screen)};
++    lock.unlock();
++    if (told != 0) APS5_LOG_OUT("extra pictures: %d pictures a second from now on; ms for a normal and an extra one: main thread %.2f %.2f, drawing %.2f %.2f, card %.2f %.2f, screen %.2f", told, times[0], times[1], times[2], times[3], times[4], times[5], times[6]);
++    return pictures;
++}
++
++// The step took so long that its extra picture would come more than half a picture late
++bool StepPace::ExtraInTime() {
++    if (!Fitting()) return true;
++    std::lock_guard lock(mutex);
++    if (next == 0 || behindWhole.count < 10 || mainNormal.count < 10) return true;
++    const auto& step = steps[(next - 1) % steps.size()];
++    const auto due = Due(step.picture + 1, step.slot + 1);
++    if (due == 0) return true;
++    const auto delay = Now() - step.start - mainNormal.Middle();
++    // After some steps without an extra picture its own time is old: it cannot take longer than the normal picture and the slowest part again
++    const auto whole = std::min(behindWhole.Middle(), normalWhole.Middle() + std::max({mainExtra.Middle(), drawNormal.Middle(), cardNormal.Middle()}));
++    if (step.start + whole + delay <= due + every * tickLength / 2) return true;
++    ++notes.skipped;
++    return false;
++}
++
++bool StepPace::BeforeExtra(std::int64_t picture) {
++    const auto now = Now();
++    std::int64_t until = now;
++    if (Fitting()) {
++        std::lock_guard lock(mutex);
++        if (const auto time = Due(picture, Slot(picture)); time != 0 && notedExtra >= 10) {
++            auto usual = neededExtra;
++            const auto count = static_cast<std::ptrdiff_t>(std::min(notedExtra, REMEMBERED));
++            std::nth_element(usual.begin(), usual.begin() + count / 2, usual.begin() + count);
++            if (now + std::min(usual[static_cast<std::size_t>(count / 2)], normalWhole.Middle()) > time + every * tickLength / 2) { ++notes.skipped; return false; }
++        }
++    }
++    {
++        std::lock_guard lock(mutex);
++        if (const auto time = Due(picture, Slot(picture)); time != 0) until = std::clamp(std::min(time - NeededExtra(), time + every * tickLength - Needed() - COPYING) - Reserve(), now, now + 20'000'000);
++    }
++    if (until - ASK_AHEAD > now) PreciseSleepUs(static_cast<unsigned long long>((until - ASK_AHEAD - now) / 1000));
++    if (const auto read = refresh.load(); read != nullptr && until > now) { askedAt = Now(); read(0); }
++    if (const auto left = until - Now(); left > 1000) PreciseSleepUs(static_cast<unsigned long long>(left / 1000));
++    std::lock_guard lock(mutex);
++    if (next != 0) steps[(next - 1) % steps.size()].extraStart = until;
++    ++notes.waiting;
++    return true;
++}
++
++void StepPace::Mark(int point) {
++    std::lock_guard lock(mutex);
++    if (next == 0) return;
++    const auto now = Now();
++    // Drawing may run on into the next step: then the mark belongs to the step before
++    auto* step = &steps[(next - 1) % steps.size()];
++    if (point >= 3 && step->marks[static_cast<std::size_t>(point) - 2] == 0 && next > 1) step = &steps[(next - 2) % steps.size()];
++    step->marks[static_cast<std::size_t>(point)] = now;
++    if (point == 3) drawnAfter[notedDrawn++ % REMEMBERED] = now - step->start;
++    notes.stage[point] += static_cast<double>(now - step->start) / 1e6;
++    ++counts[static_cast<std::size_t>(point)];
++}
++
++StepPace::Notes StepPace::Take() {
++    std::lock_guard lock(mutex);
++    auto taken = notes;
++    const auto count = std::min(noted, REMEMBERED);
++    auto sorted = needed;
++    std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
++    if (count != 0) { taken.least = static_cast<double>(sorted[0]) / 1e6; taken.needed = static_cast<double>(sorted[count / 2]) / 1e6; taken.most = static_cast<double>(sorted[count - 1]) / 1e6; }
++    if (taken.steps != 0) { taken.waited /= taken.steps; taken.inputAge /= taken.steps; taken.apart /= taken.steps; taken.share /= taken.steps; }
++    for (std::size_t i = 0; i < counts.size(); ++i) if (counts[i] != 0) taken.stage[i] /= counts[i];
++    counts = {};
++    notes = {};
++    return taken;
++}
++
++extern "C" void LibcScreenTook_nid_no_patch(std::int64_t time) noexcept {
++    std::lock_guard lock(mutex);
++    screen.Add(time);
++}
++
++extern "C" void LibcScreenTick_nid_no_patch(std::uint64_t number, std::int64_t time, std::int64_t length) noexcept {
++    std::lock_guard lock(mutex);
++    tick = number;
++    tickTime = time;
++    tickLength = length;
++}
++
++static void Finished(std::int64_t picture) noexcept {
++    const auto now = Now();
++    std::unique_lock lock(mutex);
++    // The step the picture belongs to is the last one that started with this number or a lower one: extra pictures come after the step's own
++    const Step* step = nullptr;
++    for (const auto& s : steps) if (s.picture >= 0 && s.picture <= picture && (step == nullptr || s.picture > step->picture)) step = &s;
++    if (step == nullptr || picture - step->picture > 3) return;
++    { // how long this picture alone kept the drawing thread and the graphics card busy
++        const bool extra = picture != step->picture;
++        const auto& before = steps[(static_cast<std::size_t>(step - steps.data()) + steps.size() - 1) % steps.size()];
++        const auto drawnLast = extra ? step->marks[3] : std::max(before.marks[3], before.marks[4]);
++        const auto began = std::max(extra ? step->marks[2] : step->marks[1], drawnLast), drawn = step->marks[extra ? 4 : 3];
++        if (began != 0 && drawn > began) (extra ? drawExtra : drawNormal).Add(drawn - began);
++        if (began != 0) (extra ? cardExtra : cardNormal).Add(now - std::max(began, lastReady));
++        if (!extra) normalWhole.Add(now - step->start);
++        else if (step->extraStart == 0) behindWhole.Add(now - step->start);
++        lastReady = now;
++    }
++    const auto time = now - step->start - (picture - step->picture) * every * tickLength;
++    if (picture == step->picture) needed[noted++ % REMEMBERED] = time;
++    else if (step->extraStart != 0) neededExtra[notedExtra++ % REMEMBERED] = now - step->extraStart;
++    else {
++        neededBehind[notedBehind++ % REMEMBERED] = time;
++        // What it would have needed on its own, or old times would decide for ever
++        if (step->marks[3] != 0 && step->marks[2] > step->marks[1]) neededExtra[notedExtra++ % REMEMBERED] = now - std::max(step->marks[3], step->marks[2]) + step->marks[2] - step->marks[1];
++    }
++    ++notes.pictures;
++    if (const auto kind = static_cast<std::size_t>(picture - step->picture); kind < 2) { notes.stage[5 + kind] += static_cast<double>(now - step->start) / 1e6; ++counts[5 + kind]; }
++    const auto due = tickTime + (static_cast<std::int64_t>(takenTick + static_cast<std::uint64_t>(Slot(picture) - Slot(taken)) * every) - static_cast<std::int64_t>(tick)) * tickLength;
++    if (taken != 0 && watched < 0) ++watched; else if (taken != 0) Shorten(due - now);
++    if (taken != 0 && now > due) ++notes.late;
++    if (taken != 0 && now > due + LATE) lateNow = true;
++    if (taken != 0 && now > due + VERY_LATE) ++notes.veryLate;
++    // ANYPS5_STEP_PACE_LOG=1: every late picture is in the log, not only the very late ones and one of them a second
++    static const bool log = std::getenv("ANYPS5_STEP_PACE_LOG") != nullptr;
++    static std::int64_t toldAt = 0;
++    if (taken != 0 && now > due + (log ? 0 : VERY_LATE) && (log || now - toldAt > 1'000'000'000)) {
++        toldAt = now;
++        const auto s = *step;
++        lock.unlock();
++        const auto ms = [&](std::int64_t t) { return t == 0 ? 0.0 : static_cast<double>(t - s.start) / 1e6; };
++        APS5_LOG_OUT("extra pictures: late: picture %lld by %.2f ms; ms after the start: calculated %.2f, copied %.2f %.2f, drawn %.2f %.2f, finished %.2f; woke %.2f late", static_cast<long long>(picture), static_cast<double>(now - due) / 1e6, ms(s.marks[0]), ms(s.marks[1]), ms(s.marks[2]), ms(s.marks[3]), ms(s.marks[4]), ms(now), static_cast<double>(s.due) / 1e6);
++    }
++}
++
++extern "C" void LibcPictureReady_nid_no_patch(std::int64_t picture) noexcept { if (!ByCard()) Finished(picture); }
++extern "C" void LibcPictureDone_nid_no_patch(std::int64_t picture) noexcept { if (ByCard()) Finished(picture); }
++
++// An extra picture that is finished more than half a picture's time after its moment is not shown: the next step's picture follows
++// right away. ANYPS5_EXTRA_DROP=0: shown late
++extern "C" bool LibcPictureTooLate_nid_no_patch(std::int64_t picture) noexcept {
++    static const bool on = [] { const char* text = std::getenv("ANYPS5_EXTRA_DROP"); return text == nullptr || text[0] != '0'; }();
++    if (!on || !StepPace::On()) return false;
++    std::lock_guard lock(mutex);
++    if (next == 0 || taken == 0 || tickLength == 0 || picture <= taken || picture - taken >= 16) return false;
++    const Step* step = nullptr;
++    for (const auto& s : steps) if (s.picture >= 0 && s.picture <= picture && (step == nullptr || s.picture > step->picture)) step = &s;
++    if (step == nullptr || step->picture == picture || picture - step->picture > 1) return false;
++    const auto due = tickTime + (static_cast<std::int64_t>(takenTick + static_cast<std::uint64_t>(Slot(picture) - Slot(taken)) * every) - static_cast<std::int64_t>(tick)) * tickLength;
++    if (Now() <= due + every * tickLength / 2) return false;
++    ++notes.dropped;
++    return true;
++}
++
++// How many pictures' time after the last one this picture belongs on the screen: 2 where an extra picture is missing in between, more where
++// steps were not drawn. Without this
++// it went to the screen as soon as it was finished, and the game ran too fast. ANYPS5_STEP_PLACES=0: as before
++extern "C" std::uint32_t LibcPicturePlaces_nid_no_patch(std::int64_t picture) noexcept {
++    static const bool on = [] { const char* text = std::getenv("ANYPS5_STEP_PLACES"); return text == nullptr || text[0] != '0'; }();
++    if (!on || !StepPace::On()) return 1;
++    std::lock_guard lock(mutex);
++    if (next == 0 || taken == 0 || picture <= taken || picture - taken >= 16) return 1;
++    return static_cast<std::uint32_t>(std::clamp<std::int64_t>(Slot(picture) - Slot(taken), 1, 8));
++}
++
++extern "C" void LibcPictureTaken_nid_no_patch(std::int64_t picture, std::uint64_t at, std::uint32_t ticks) noexcept {
++    std::lock_guard lock(mutex);
++    taken = picture;
++    takenTick = at;
++    every = ticks;
++}
++
++bool StepPace::Controls(PadControls& used, PadControls& newest, bool fresh) {
++    const auto look = peek.load();
++    if (look == nullptr) return false;
++    if (const auto read = refresh.load(); fresh && read != nullptr && Now() - askedAt > 2 * ASK_AHEAD) read(100'000);
++    return look(&used, &newest);
++}
++
++extern "C" void LibcSetInputPeek_nid_no_patch(bool (*function)(PadControls*, PadControls*)) noexcept { peek.store(function); }
++extern "C" void LibcSetInputRefresh_nid_no_patch(std::int64_t (*function)(std::int64_t)) noexcept { refresh.store(function); }

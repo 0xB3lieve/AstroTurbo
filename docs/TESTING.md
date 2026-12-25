@@ -28,6 +28,8 @@ PlayroomNative.exe
 - `report.txt`, `frames.txt` and the screenshots of both versions. `report.txt` holds no personal data.
 - `run.log` from the same folder if something went wrong. It can contain folder names, and so your Windows user name.
 - Anything that looks wrong only in this version: flicker, missing objects, black or odd colours, stutter, a crash.
+- In 120 FPS: anything that shakes, jumps back and forth or leaves a trail while it moves, above all on moving platforms,
+  in suits and in boss fights. `run.log` has lines with `extra pictures:` that help to find the reason.
 
 ## If it crashes, does not start or is slower than the original
 
@@ -42,3 +44,4 @@ Try these one at a time and say which one helps. Each is typed in a command prom
 | `set KYTY_GAME_OWN_CORE=0` | only the core of the game's main thread |
 | `set ANYPS5_AMD_INSTRUCTIONS=0` | the PS5's own instructions on AMD processors |
 | `set ANYPS5_PAIR_SEARCH=0` | the new physics pair search |
+| Graphics: Frame rate limit **60 FPS** | the extra pictures of the 120 FPS mode |

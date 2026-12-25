@@ -5,7 +5,7 @@ own dump of the game (PS5, `PPSA01325`, version `01.905.000`), based on
 [PlayroomNative](https://github.com/KakaoXI/PlayroomNative) and
 [AnyKyty](https://github.com/simnJS/AnyPS5/tree/AnyKyty).
 
-- **60 or 120 FPS**, up to 4K, with DLSS on NVIDIA RTX cards.
+- **60 or 120 FPS**, up to 4K, with DLSS on NVIDIA RTX cards. At 120 the game itself keeps the PS5's exact timing.
 - **No shader stutter**: all 2,454 shaders of the game are prepared before the first start.
 - **Nothing lowered**: same picture, same effects, same settings as before.
 
@@ -23,7 +23,9 @@ own dump of the game (PS5, `PPSA01325`, version `01.905.000`), based on
 After a graphics driver update the next start prepares the shaders once more, also on its own. **Prepare shaders** in the
 launcher does it whenever you like, without starting the game.
 
-**120 FPS**: Graphics, *Frame rate limit*. Needs a display with 120 Hz or more.
+**120 FPS**: Graphics, *Frame rate limit*. The game still moves in the PS5's steps of 1/60 s, so jumps, slides and physics
+are the same as at 60. After each step the engine draws one more full picture, moved ahead to the moment it is shown. Any
+display works, but one below 120 Hz cannot show all of the pictures. 60 stays the default.
 **DLSS** (NVIDIA RTX): Graphics, *Upscale type*. It needs one file from NVIDIA that may not be included; the launcher opens
 NVIDIA's page and the folder to put it in.
 
@@ -41,7 +43,8 @@ NVIDIA's page and the folder to put it in.
 
 **Tested so far on one PC**: Ryzen 7 9800X3D, RTX 5090, Windows 11. **AMD and Intel GPUs, Intel CPUs and CPUs with
 fewer than 8 cores have not been tested yet.** If you have one, [docs/TESTING.md](docs/TESTING.md) is a
-20-minute test that helps a lot.
+20-minute test that helps a lot. **The 120 FPS mode** ran at the start of 37 levels; boss fights, cutscenes, speedrun
+timers and levels played from start to finish still need testing.
 
 ## How much faster
 
@@ -86,6 +89,21 @@ GPU usage). Beach speedrun was measured in 4K, because that level does not run a
 
 Normal play in 4K with TAA is **2.5x** faster on average: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
+### Input lag at 120 FPS
+
+From the button press until the first picture that shows it is in the window, in milliseconds. Controller and display add
+their own delay. **Before** is the 120 FPS setting of v0.9.1, **after** is v0.10.0, on the same PC. Average of one to three
+runs with 10 to 12 presses each; runs differ by up to 3 ms.
+
+| Level | Input | Before | After |
+|---|---|---|---|
+| GPU Jungle | Camera | 53 | 15 |
+| GPU Jungle | Walking | 61 | 32 |
+| GPU Jungle | Jumping | 52 | 16 |
+| Cooling Springs | Camera | 52 | 13 |
+| Cooling Springs | Walking | 63 | 28 |
+| Cooling Springs | Jumping | 54 | 14 |
+
 ## Main optimizations
 
 No setting, resolution or effect was lowered.
@@ -127,6 +145,18 @@ No setting, resolution or effect was lowered.
 - **Original AMD instructions.** 4,871 places where `vrcpps`, `vrsqrtps` and `vrsqrtss` had been replaced for Intel CPUs run
   the PS5's own instructions again on AMD CPUs.
 
+**120 FPS**
+
+- **Extra pictures, not extra steps.** The game runs its own 1/60 s steps. Between two of them its last state is drawn a
+  second time: the newest controller input turns the camera and moves Astro with the game's own movement code, his animation
+  goes on, and everything else moves along its current speed. All changed values are put back before the next step.
+- **Not frame generation.** Every picture is fully rendered from the 3D scene with its own motion vectors for TAA and DLSS.
+  Nothing is blended from finished pictures, and no picture waits for the next one.
+- **Steps start as late as they can.** The engine measures how long a picture needs until the GPU has finished it and
+  starts each step just in time, so the controller is read late and no finished picture waits in line.
+- **Slower PCs.** When there is no time for 120, fewer steps get an extra picture (105, 100, 90, 80, 75 or 60 per second).
+  Below 60, steps are calculated without being drawn, so the game keeps its speed.
+
 **GPU**
 
 - **Indexed register reads.** Shaders that pick a register by index were translated into a chain of selects over every
@@ -156,8 +186,9 @@ No setting, resolution or effect was lowered.
 - **System libraries:** GCC 15 for AVX2.
 
 The code is in patches [`0022`](Source/anykyty-patches/0022-faster-graphics-core.patch) (graphics core, shaders),
-[`0023`](Source/anykyty-patches/0023-faster-system-libraries.patch) (system libraries) and
-[`0024`](Source/anykyty-patches/0024-playroom-game-code.patch) (game code).
+[`0023`](Source/anykyty-patches/0023-faster-system-libraries.patch) (system libraries),
+[`0024`](Source/anykyty-patches/0024-playroom-game-code.patch) (game code) and
+[`0028`](Source/anykyty-patches/0028-120-fps-extra-pictures.patch) (120 FPS).
 
 ## More
 

@@ -441,9 +441,17 @@ namespace PlayroomNative
             Row(page, ref y, "g.fps", fps, 300, "g.fps.d");
             timestep = Choice(Timesteps, "timestep", false);
             Row(page, ref y, "g.timestep", timestep, 300, "g.timestep.d");
-            // Fixed game steps need 60 frames per second: the frame rate limit does not apply then.
-            timestep.SelectedIndexChanged += delegate { fps.Enabled = ChoiceValue(timestep) != "fixed"; };
-            fps.Enabled = ChoiceValue(timestep) != "fixed";
+            // Fixed game steps need 60 frames per second: the frame rate limit does not apply then. At 120 FPS the game's
+            // steps are 1/60 s anyway, so there is nothing to choose.
+            EventHandler together = delegate
+            {
+                var fixedSteps = ChoiceValue(timestep) == "fixed";
+                fps.Enabled = !fixedSteps;
+                timestep.Enabled = fixedSteps || ChoiceValue(fps) != "120";
+            };
+            timestep.SelectedIndexChanged += together;
+            fps.SelectedIndexChanged += together;
+            together(null, EventArgs.Empty);
             present = Choice(PresentModes, "presentMode", false);
             Row(page, ref y, "g.vsync", present, 300, null);
             upscaleType = Choice(UpscaleTypes, "upscaleType", false);

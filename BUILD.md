@@ -127,7 +127,7 @@ Tools\play_anykyty.bat
   and prepared before the next start, which shortens the freezes when worlds load.
 - Saves: `Output\anykyty\_sd_mem\`. Back this folder up before rebuilding or deleting `Output`.
 - Options (environment variables, see AnyKyty's [user guide](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/ANYKYTY.md#settings)):
-  `ANYPS5_VBLANK_HZ=30` for a steady 30 fps, `ANYPS5_LANGUAGE` for the console language, F10 for the overlay.
+  `ANYPS5_VBLANK_HZ=30` for a steady 30 fps, `ANYPS5_VBLANK_HZ=120` with `ANYPS5_EXTRA_PICTURES=1` for 120 FPS, `ANYPS5_LANGUAGE` for the console language, F10 for the overlay.
 
 ## Launcher
 
@@ -221,7 +221,7 @@ The name, the address and the version are in `Source/launcher/Project.cs`, and n
 ```powershell
 powershell -File Tools\build_anykyty.ps1 -Setup -DownloadToolchain
 powershell -File Tools\package_release.ps1
-powershell -File Tools\release_notes.ps1 -Tag v0.9.1 -Out release-notes.md
+powershell -File Tools\release_notes.ps1 -Tag v0.10.0 -Out release-notes.md
 ```
 
 `Tools/package_release.ps1` makes `Build/package/<name>-v<version>-Windows-x64.zip`. It refuses a package that contains

@@ -3,7 +3,7 @@
 Average fps at the start of each level. **Before** is PlayroomNative v0.3.15-preview, **after** is AstroTurbo, both on
 the same PC: Ryzen 7 9800X3D, RTX 5090, Windows 11. No frame limit, no frame generation. Runs differ by 1-5%.
 
-Above 120 fps the game itself would run too fast, so these numbers show headroom. For playing, the limit is 120.
+These numbers show headroom. For playing, the limit is 120.
 
 ## CPU only
 
@@ -58,6 +58,21 @@ With the game's own TAA.
 | Ball Rolling, area 5 | 146 | 226 | 1.5x |
 | **Average** | | | **2.5x** |
 
+## Input lag at 120 FPS
+
+From the button press until the first picture that shows it is in the window, in milliseconds. Controller and display add
+their own delay. **Before** is the 120 FPS setting of v0.9.1, **after** is v0.10.0, on the same PC. Average of one to three
+runs with 10 to 12 presses each; runs differ by up to 3 ms.
+
+| Level | Input | Before | After |
+|---|---|---|---|
+| GPU Jungle | Camera | 53 | 15 |
+| GPU Jungle | Walking | 61 | 32 |
+| GPU Jungle | Jumping | 52 | 16 |
+| Cooling Springs | Camera | 52 | 13 |
+| Cooling Springs | Walking | 63 | 28 |
+| Cooling Springs | Jumping | 54 | 14 |
+
 ## What was changed
 
 No setting, resolution or effect was lowered.
@@ -99,6 +114,18 @@ No setting, resolution or effect was lowered.
 - **Original AMD instructions.** 4,871 places where `vrcpps`, `vrsqrtps` and `vrsqrtss` had been replaced for Intel CPUs run
   the PS5's own instructions again on AMD CPUs.
 
+**120 FPS**
+
+- **Extra pictures, not extra steps.** The game runs its own 1/60 s steps. Between two of them its last state is drawn a
+  second time: the newest controller input turns the camera and moves Astro with the game's own movement code, his animation
+  goes on, and everything else moves along its current speed. All changed values are put back before the next step.
+- **Not frame generation.** Every picture is fully rendered from the 3D scene with its own motion vectors for TAA and DLSS.
+  Nothing is blended from finished pictures, and no picture waits for the next one.
+- **Steps start as late as they can.** The engine measures how long a picture needs until the GPU has finished it and
+  starts each step just in time, so the controller is read late and no finished picture waits in line.
+- **Slower PCs.** When there is no time for 120, fewer steps get an extra picture (105, 100, 90, 80, 75 or 60 per second).
+  Below 60, steps are calculated without being drawn, so the game keeps its speed.
+
 **GPU**
 
 - **Indexed register reads.** Shaders that pick a register by index were translated into a chain of selects over every
@@ -128,12 +155,15 @@ No setting, resolution or effect was lowered.
 - **System libraries:** GCC 15 for AVX2.
 
 The code is in patches [`0022`](../Source/anykyty-patches/0022-faster-graphics-core.patch) (graphics core, shaders),
-[`0023`](../Source/anykyty-patches/0023-faster-system-libraries.patch) (system libraries) and
-[`0024`](../Source/anykyty-patches/0024-playroom-game-code.patch) (game code).
+[`0023`](../Source/anykyty-patches/0023-faster-system-libraries.patch) (system libraries),
+[`0024`](../Source/anykyty-patches/0024-playroom-game-code.patch) (game code) and
+[`0028`](../Source/anykyty-patches/0028-120-fps-extra-pictures.patch) (120 FPS).
 
 ## Checks
 
 - The rewritten physics search gives the same result as the game's own code: more than 145,000 searches, no difference.
 - Pictures of nine levels were compared by eye with the original: no visible difference.
 - In 35 level starts with an empty driver cache no frame waited for a shader of the game.
-- Not tested: a long play session, AMD and Intel GPUs, Intel CPUs.
+- 120 FPS: 119.9 to 120.0 fps at the start of all 37 levels tested. In Beach speedrun, Cooling Springs and CPU Plaza the same
+  recorded input gave exactly the same game with and without the extra pictures.
+- Not tested: a long play session, AMD and Intel GPUs, Intel CPUs. At 120 FPS also boss fights, cutscenes and speedrun timers.
