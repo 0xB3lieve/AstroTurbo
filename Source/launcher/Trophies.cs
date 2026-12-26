@@ -173,6 +173,9 @@ namespace PlayroomNative
         }
 
         // The trophy's icon, 64 x 64; null when the package has none.
+        // Drawn 64 wide at 100 %, so this is enough up to 300 %.
+        const int IconSize = 192;
+
         public Image LoadIcon(int id)
         {
             KeyValuePair<long, long> place;
@@ -182,11 +185,11 @@ namespace PlayroomNative
                 using (var stream = new MemoryStream(ucp, (int)place.Key, (int)place.Value, false))
                 using (var image = Image.FromStream(stream))
                 {
-                    var icon = new Bitmap(64, 64);
+                    var icon = new Bitmap(IconSize, IconSize);
                     using (var g = Graphics.FromImage(icon))
                     {
                         g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                        g.DrawImage(image, 0, 0, 64, 64);
+                        g.DrawImage(image, 0, 0, IconSize, IconSize);
                     }
                     return icon;
                 }

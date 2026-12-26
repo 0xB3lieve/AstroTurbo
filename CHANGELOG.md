@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.11.0 — 2026-12-26
+
+- **Fixed: Astro flickered at 120 FPS while standing still.** The predicted poses of his body, scarf and attached objects
+  (PSP, headset) shared one buffer that several threads wrote, so a picture could mix two poses. Every object now has its
+  own (patch `0029`).
+- **Fixed: the DualSense's microphone was always silent over USB.** The engine told the controller to mute it. The controller's
+  microphone is now the default where the game asks you to blow; without one it is the Windows default. Not tested yet: how
+  well the game notices real blowing.
+- **New Audio page in the launcher:** volume, speakers or headphones, volume of the controller's own speaker (0-200%),
+  microphone, and silence while another window is in front. The chosen output device had no effect before; when it is
+  missing the game plays on the Windows default.
+- **The launcher is sharp at every Windows scaling.** It was drawn at 100% and stretched. Lists and scrollbars are dark now.
+- **More in the log of a playthrough** (`KYTY_SLOW_LOG=<file>`): flickers with a small picture, marks set by pressing both
+  sticks (L3 + R3), gaps in the sound, freezes and memory use.
+
 ## v0.10.0 — 2026-12-25
 
 - **120 FPS with the PS5's exact game timing.** The game used to take steps of 1/120 s at 120 FPS, which carried Astro

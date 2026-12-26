@@ -133,7 +133,7 @@ Tools\play_anykyty.bat
 
 `AstroTurbo.exe` (built by `install.ps1`, or by `Tools\build_launcher.ps1` with the C# compiler that ships with
 Windows) is a small settings window: dump folder and Convert / Update, resolution, window mode, frame-rate limit,
-VSync, upscale type, DLSS mode, output filter (FSR 1, CMAA2, sharpening), HDR, mouse speed, touchpad swipe, vibration, game language, performance
+VSync, upscale type, DLSS mode, output filter (FSR 1, CMAA2, sharpening), HDR, volume, output device, controller speaker, microphone, mouse speed, touchpad swipe, vibration, game language, performance
 overlay, shader-compiling mode, GPU choice and frame-time recording, plus Play, Saves, Logs and Prepare shaders. The settings are kept
 in `PlayroomNative.settings.json` beside it, a flat JSON file you can also edit by hand; each one becomes an
 AnyKyty environment variable (see AnyKyty's [settings](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/ANYKYTY.md#settings)),
@@ -221,7 +221,7 @@ The name, the address and the version are in `Source/launcher/Project.cs`, and n
 ```powershell
 powershell -File Tools\build_anykyty.ps1 -Setup -DownloadToolchain
 powershell -File Tools\package_release.ps1
-powershell -File Tools\release_notes.ps1 -Tag v0.10.0 -Out release-notes.md
+powershell -File Tools\release_notes.ps1 -Tag v0.11.0 -Out release-notes.md
 ```
 
 `Tools/package_release.ps1` makes `Build/package/<name>-v<version>-Windows-x64.zip`. It refuses a package that contains

@@ -14,16 +14,17 @@ namespace PlayroomNative
         public static int Run(string dump)
         {
             int code = 1;
+            Ui.Scale = Ui.ScaleOf(Cursor.Position);
             var form = new Form
             {
                 Text = L.S("convert.title"), FormBorderStyle = FormBorderStyle.FixedDialog, ControlBox = false, TopMost = true,
-                StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(480, 92), Font = new Font("Segoe UI", 9.5f),
+                StartPosition = FormStartPosition.CenterScreen, AutoScaleMode = AutoScaleMode.None, ClientSize = Ui.Size(480, 92), Font = Ui.Font("Segoe UI", 9.5f),
                 BackColor = Color.FromArgb(22, 26, 46), ForeColor = Color.White
             };
             var bar = new ProgressBar { Maximum = 1000 };
-            bar.SetBounds(14, 14, 452, 22);
+            Ui.Place(bar, 14, 14, 452, 22);
             var line = new Label { AutoSize = false, BackColor = Color.Transparent, ForeColor = Color.White };
-            line.SetBounds(14, 46, 452, 38);
+            Ui.Place(line, 14, 46, 452, 38);
             form.Controls.AddRange(new Control[] { bar, line });
             form.Shown += delegate
             {

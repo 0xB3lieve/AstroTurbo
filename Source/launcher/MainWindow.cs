@@ -25,6 +25,13 @@ namespace PlayroomNative
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                      ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
         }
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try { SetWindowTheme(Handle, "DarkMode_Explorer", null); } catch (Exception) { }   // a dark scrollbar, from Windows 10 1809 on
+        }
+        [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr window, string name, string parts);
     }
 
     sealed class MainWindow : Form
@@ -41,7 +48,7 @@ namespace PlayroomNative
         readonly Settings settings;
         Bitmap art, background;
         Rectangle windowedBounds;
-        bool fullscreen, running;
+        bool fullscreen, running, resizing;
         string currentPage = "home";
         readonly Dictionary<string, Control> pages = new Dictionary<string, Control>();
         readonly Dictionary<string, Button> navButtons = new Dictionary<string, Button>();
@@ -49,7 +56,7 @@ namespace PlayroomNative
         Pane sidebar, card, home, dumpBoxPanel, padsPanel, trophiesPage;
         readonly Dictionary<int, Image> trophyIcons = new Dictionary<int, Image>();
         readonly Dictionary<int, Control> trophyRows = new Dictionary<int, Control>();
-        readonly Font rowTitleFont = new Font("Segoe UI Semibold", 11f), rowFont = new Font("Segoe UI", 9f);
+        Font rowTitleFont, rowFont;
 
         // Settings controls, rebuilt with the window when the language changes.
         TextBox dumpBox, gpu;
@@ -59,12 +66,12 @@ namespace PlayroomNative
         int tipIndex, tipSlideStep;
         const int TipCount = 15;
         Button play, convert, savesButton, logsButton, prepareButton, folderButton, zarButton, fullscreenButton;
-        ComboBox resolution, aspect, window, fps, timestep, present, upscaleType, dlssMode, renderScale, outputFilter, pipelines, language, overlay, microphone,
+        ComboBox resolution, aspect, window, fps, timestep, present, upscaleType, dlssMode, renderScale, outputFilter, pipelines, language, overlay, speaker, microphone,
             touchKey, uiLanguage, memoryMode;
-        CheckBox hdr, stretch, touchpad, record, compileNotice, trophyNotice, mouseGyro, stickGyro, padAutoAssign, nativeRt, invertCameraX, invertCameraY;
+        CheckBox muteInBackground, hdr, stretch, touchpad, record, compileNotice, trophyNotice, mouseGyro, stickGyro, padAutoAssign, nativeRt, invertCameraX, invertCameraY;
         bool nativeRtAmd;   // the ray tracing box was drawn for an AMD card
         NumericUpDown sensitivity, gyroScale, tiltDegrees;
-        TrackBar triggerSlider, rumbleSlider, padHapticsSlider;
+        TrackBar volumeSlider, padSpeakerSlider, triggerSlider, rumbleSlider, padHapticsSlider;
 
         static readonly string[][] Resolutions = {
             new[] { "auto", "res.auto" }, new[] { "1920x1080", "1920 x 1080" }, new[] { "2560x1440", "2560 x 1440" },
@@ -100,17 +107,17 @@ namespace PlayroomNative
             this.settings = settings;
             L.Use(settings["uiLanguage"]);
             Text = Project.Name + " - Astro's Playroom";
-            Font = new Font("Segoe UI", 9.5f);
-            AutoScaleMode = AutoScaleMode.Dpi;
+            var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Ui.Scale = Ui.ScaleOf(area.Location);
+            Font = Ui.Font("Segoe UI", 9.5f);
+            AutoScaleMode = AutoScaleMode.None;   // done here, see Ui
             BackColor = CardBack;
             ForeColor = Color.White;
             DoubleBuffered = true;
             KeyPreview = true;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(980, 660);
-            var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-            Size = new Size(Math.Min(1200, area.Width), Math.Min(800, area.Height));
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
+            MinimumSize = Smallest(area);
+            Size = new Size(Math.Min(Ui.Px(1200), area.Width), Math.Min(Ui.Px(800), area.Height));
             art = LoadArt();
             RenderBackground();   // setting Size above drew it before the art was loaded
             BuildUi();
@@ -150,8 +157,9 @@ namespace PlayroomNative
                     using (var stream = new MemoryStream(File.ReadAllBytes(place)))
                     using (var image = Image.FromStream(stream))
                     {
-                        // Kept at 1920 x 1080 at most: enough for the window and a fraction of the 4K file's memory.
-                        double scale = Math.Min(1.0, Math.Min(1920.0 / image.Width, 1080.0 / image.Height));
+                        // No larger than the screen shows it: a fraction of the 4K file's memory on a smaller one.
+                        var screen = Screen.FromPoint(Cursor.Position).Bounds;
+                        double scale = Math.Min(1.0, Math.Max((double)screen.Width / image.Width, (double)screen.Height / image.Height));
                         var copy = new Bitmap(Math.Max(1, (int)(image.Width * scale)), Math.Max(1, (int)(image.Height * scale)));
                         using (var g = Graphics.FromImage(copy))
                         {
@@ -173,7 +181,7 @@ namespace PlayroomNative
             var next = new Bitmap(size.Width, size.Height);
             using (var g = Graphics.FromImage(next))
             {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.InterpolationMode = resizing ? InterpolationMode.Low : InterpolationMode.HighQualityBicubic;
                 var whole = new Rectangle(Point.Empty, size);
                 if (art != null)
                 {
@@ -216,6 +224,20 @@ namespace PlayroomNative
             else e.Graphics.Clear(CardBack);
         }
 
+        protected override void OnResizeBegin(EventArgs e)
+        {
+            resizing = true;
+            base.OnResizeBegin(e);
+        }
+
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            resizing = false;
+            RenderBackground();
+            Invalidate(true);
+        }
+
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
@@ -223,6 +245,37 @@ namespace PlayroomNative
             RenderBackground();
             LayoutPages();
             Invalidate(true);
+        }
+
+        static Size Smallest(Rectangle area)
+        {
+            return new Size(Math.Min(Ui.Px(1130), area.Width), Math.Min(Ui.Px(660), area.Height));
+        }
+
+        // Moved to a screen with another scaling, or the scaling was changed: everything is built again at the new size.
+        protected override void WndProc(ref Message m)
+        {
+            const int DpiChanged = 0x02E0;
+            if (m.Msg == Ui.SetIcon)
+            {
+                var icon = Ui.Icon(m.WParam);
+                if (icon != IntPtr.Zero) m.LParam = icon;
+            }
+            base.WndProc(ref m);
+            if (m.Msg != DpiChanged || sidebar == null) return;
+            var scale = (m.WParam.ToInt64() & 0xFFFF) / 96f;
+            if (Math.Abs(scale - Ui.Scale) < 0.001f) return;
+            Collect();
+            Ui.Scale = scale;
+            var place = Ui.SuggestedPlace(m.LParam);
+            var page = currentPage;
+            Font = Ui.Font("Segoe UI", 9.5f);
+            MinimumSize = Size.Empty;
+            BuildUi();
+            Bounds = fullscreen ? Screen.FromRectangle(place).Bounds : place;
+            MinimumSize = Smallest(Screen.FromRectangle(place).WorkingArea);
+            Ui.RenewIcons(this);
+            ShowPage(page);
         }
 
         void SetFullscreen(bool on)
@@ -239,7 +292,7 @@ namespace PlayroomNative
             else
             {
                 FormBorderStyle = FormBorderStyle.Sizable;
-                Bounds = windowedBounds.Width > 0 ? windowedBounds : new Rectangle(Location, new Size(1200, 800));
+                Bounds = windowedBounds.Width > 0 ? windowedBounds : new Rectangle(Location, Ui.Size(1200, 800));
             }
             settings["launcherFullscreen"] = on ? "1" : "0";
             if (fullscreenButton != null) fullscreenButton.Text = (on ? "⤡  " + L.S("ui.windowed") : "⤢  " + L.S("ui.fullscreen")) + "   (F11)";
@@ -250,6 +303,8 @@ namespace PlayroomNative
         void BuildUi()
         {
             SuspendLayout();
+            rowTitleFont = Ui.Font("Segoe UI Semibold", 11f);
+            rowFont = Ui.Font("Segoe UI", 9f);
             foreach (Control control in Controls.Cast<Control>().ToList()) control.Dispose();
             Controls.Clear();
             pages.Clear();
@@ -268,6 +323,7 @@ namespace PlayroomNative
             Controls.Add(card);
             BuildHome();
             pages["graphics"] = BuildGraphics();
+            pages["audio"] = BuildAudio();
             pages["controls"] = BuildControls();
             pages["trophies"] = BuildTrophies();
             pages["advanced"] = BuildAdvanced();
@@ -282,27 +338,34 @@ namespace PlayroomNative
         {
             sidebar = new Pane { BackColor = Color.FromArgb(175, 5, 10, 30) };
             Controls.Add(sidebar);
-            var name = new Label { Text = Project.Name, AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 17f) };
-            name.Location = new Point(20, 22);
+            var name = new Label { Text = Project.Name, AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = Ui.Font("Segoe UI Semibold", 17f) };
+            name.Location = Ui.At(20, 22);
             sidebar.Controls.Add(name);
-            var tag = new Label { Text = L.S("app.subtitle"), BackColor = Color.Transparent, ForeColor = Muted, Font = new Font("Segoe UI", 8.5f), AutoSize = false };
-            tag.SetBounds(22, 60, SidebarWidth - 34, 36);
+            var tag = new Label { Text = L.S("app.subtitle"), BackColor = Color.Transparent, ForeColor = Muted, Font = Ui.Font("Segoe UI", 8.5f), AutoSize = false };
+            Ui.Place(tag, 22, 60, SidebarWidth - 34, 36);
             sidebar.Controls.Add(tag);
             int y = 112;
-            foreach (var entry in new[] { new[] { "home", "▶", "nav.home" }, new[] { "trophies", "★", "nav.trophies" }, new[] { "graphics", "▣", "nav.graphics" }, new[] { "controls", "◉", "nav.controls" },
+            foreach (var entry in new[] { new[] { "home", "▶", "nav.home" }, new[] { "trophies", "★", "nav.trophies" }, new[] { "graphics", "▣", "nav.graphics" }, new[] { "audio", "♪", "nav.audio" }, new[] { "controls", "◉", "nav.controls" },
                                           new[] { "advanced", "⚙", "nav.advanced" }, new[] { "about", "ⓘ", "nav.about" } })
             {
                 var id = entry[0];
                 var button = new Button
                 {
-                    Text = entry[1] + "   " + L.S(entry[2]), TextAlign = ContentAlignment.MiddleLeft, FlatStyle = FlatStyle.Flat,
-                    ForeColor = Color.White, BackColor = Color.Transparent, Font = new Font("Segoe UI Semibold", 11f), Cursor = Cursors.Hand,
-                    Padding = new Padding(14, 0, 0, 0)
+                    AccessibleName = L.S(entry[2]), FlatStyle = FlatStyle.Flat,
+                    ForeColor = Color.White, BackColor = Color.Transparent, Font = Ui.Font("Segoe UI Semibold", 11f), Cursor = Cursors.Hand
+                };
+                // The signs have different widths: each stands in the middle of its own place, so that the names line up.
+                string sign = entry[1], label = L.S(entry[2]);
+                button.Paint += (sender, e) =>
+                {
+                    const TextFormatFlags Middle = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+                    TextRenderer.DrawText(e.Graphics, sign, button.Font, new Rectangle(Ui.Px(6), 0, Ui.Px(38), button.Height), Color.White, Middle | TextFormatFlags.HorizontalCenter);
+                    TextRenderer.DrawText(e.Graphics, label, button.Font, new Rectangle(Ui.Px(46), 0, button.Width - Ui.Px(46), button.Height), Color.White, Middle | TextFormatFlags.EndEllipsis);
                 };
                 button.FlatAppearance.BorderSize = 0;
                 button.FlatAppearance.MouseOverBackColor = Color.FromArgb(70, 0, 112, 243);
                 button.FlatAppearance.MouseDownBackColor = Color.FromArgb(120, 0, 112, 243);
-                button.SetBounds(10, y, SidebarWidth - 20, 46);
+                Ui.Place(button, 10, y, SidebarWidth - 20, 46);
                 button.Click += delegate { ShowPage(id); };
                 sidebar.Controls.Add(button);
                 navButtons[id] = button;
@@ -311,7 +374,7 @@ namespace PlayroomNative
             var languageLabel = new Label { Text = L.S("ui.language"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Muted };
             languageLabel.Name = "languageLabel";
             sidebar.Controls.Add(languageLabel);
-            uiLanguage = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = FieldBack, ForeColor = Color.White };
+            uiLanguage = Field(new DropBox(false));
             uiLanguage.Items.AddRange(L.Names);
             uiLanguage.SelectedIndex = Math.Max(0, Array.IndexOf(L.Codes, L.Code));
             // Later, not inside the combo's own event: rebuilding the window disposes the combo.
@@ -332,23 +395,23 @@ namespace PlayroomNative
             home = new Pane { BackColor = Color.Transparent };
             Controls.Add(home);
             pages["home"] = home;
-            homeTitle = new Label { Text = "ASTRO'S PLAYROOM", AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = new Font("Segoe UI Black", 34f) };
+            homeTitle = new Label { Text = "ASTRO'S PLAYROOM", AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = Ui.Font("Segoe UI Black", 34f) };
             home.Controls.Add(homeTitle);
-            homeSubtitle = new Label { Text = L.S("app.subtitle"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.FromArgb(205, 220, 245), Font = new Font("Segoe UI", 12f) };
+            homeSubtitle = new Label { Text = L.S("app.subtitle"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.FromArgb(205, 220, 245), Font = Ui.Font("Segoe UI", 12f) };
             home.Controls.Add(homeSubtitle);
             play = FlatButton(L.S("home.play"), Accent);
-            play.Font = new Font("Segoe UI Black", 20f);
+            play.Font = Ui.Font("Segoe UI Black", 20f);
             play.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 140, 255);
             play.FlatAppearance.MouseDownBackColor = AccentDark;
             play.Click += delegate { Play(false); };
             home.Controls.Add(play);
             AcceptButton = play;
-            status = new Label { BackColor = Color.Transparent, ForeColor = Good, Font = new Font("Segoe UI Semibold", 10f), AutoSize = false };
+            status = new Label { BackColor = Color.Transparent, ForeColor = Good, Font = Ui.Font("Segoe UI Semibold", 10f), AutoSize = false };
             home.Controls.Add(status);
 
             dumpBoxPanel = new Pane { BackColor = Color.FromArgb(160, 5, 12, 34) };
             home.Controls.Add(dumpBoxPanel);
-            var dumpLabel = new Label { Text = L.S("home.dump"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Muted, Location = new Point(14, 10) };
+            var dumpLabel = new Label { Text = L.S("home.dump"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Muted, Location = Ui.At(14, 10) };
             dumpBoxPanel.Controls.Add(dumpLabel);
             dumpBox = Field(new TextBox { Text = settings["dumpDir"] });
             dumpBox.TextChanged += delegate { RefreshStatus(); };
@@ -396,15 +459,16 @@ namespace PlayroomNative
 
             padsPanel = new Pane { BackColor = Color.FromArgb(160, 5, 12, 34), Cursor = Cursors.Hand };
             home.Controls.Add(padsPanel);
-            padsTitle = new Label { Text = "💡  " + L.S("tips.title"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 10.5f), Location = new Point(14, 10) };
+            padsTitle = new Label { Text = "💡  " + L.S("tips.title"), AutoSize = true, BackColor = Color.Transparent, ForeColor = Color.White, Font = Ui.Font("Segoe UI Semibold", 10.5f), Location = Ui.At(14, 10) };
             padsPanel.Controls.Add(padsTitle);
-            padsText = new Label { Text = Tip(tipIndex), BackColor = Color.Transparent, ForeColor = Color.FromArgb(205, 220, 245), AutoSize = false, Location = new Point(14, 36), Font = new Font("Segoe UI", 10f) };
+            padsText = new Label { Text = Tip(tipIndex), BackColor = Color.Transparent, ForeColor = Color.FromArgb(205, 220, 245), AutoSize = false, Location = Ui.At(14, 36), Font = Ui.Font("Segoe UI", 10f) };
             padsPanel.Controls.Add(padsText);
             padsPanel.Paint += (sender, e) =>
             {
                 // One dot per tip, the current one bright.
-                const int dot = 6, gap = 6;
-                int left = padsPanel.Width - 14 - TipCount * (dot + gap) + gap, top = 16;
+                int dot = Ui.Px(6), gap = Ui.Px(6);
+                int left = padsPanel.Width - Ui.Px(14) - TipCount * (dot + gap) + gap, top = Ui.Px(16);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 for (int index = 0; index < TipCount; ++index)
                     using (var brush = new SolidBrush(index == tipIndex ? Color.White : Color.FromArgb(80, 255, 255, 255)))
                         e.Graphics.FillEllipse(brush, left + index * (dot + gap), top, dot, dot);
@@ -422,7 +486,7 @@ namespace PlayroomNative
                 // Slides the new tip in from the right, slowing down at the end.
                 ++tipSlideStep;
                 var t = Math.Min(1.0, tipSlideStep / 16.0);
-                padsText.Left = 14 + (int)((1 - (1 - Math.Pow(1 - t, 3))) * 60);
+                padsText.Left = Ui.Px(14 + (1 - (1 - Math.Pow(1 - t, 3))) * 60);
                 if (t >= 1) tipSlide.Stop();
             };
         }
@@ -465,10 +529,10 @@ namespace PlayroomNative
             {
                 upscaleType.SelectedIndex = 0;
                 upscaleType.Enabled = false;
-                var notice = new Label { Text = L.S("home.noDlss"), ForeColor = Color.FromArgb(255, 170, 120), Font = new Font("Segoe UI Semibold", 10f), AutoSize = true, MaximumSize = new Size(640, 0), BackColor = Color.Transparent };
-                notice.Location = new Point(28, y);
+                var notice = new Label { Text = L.S("home.noDlss"), ForeColor = Color.FromArgb(255, 170, 120), Font = Ui.Font("Segoe UI Semibold", 10f), AutoSize = true, MaximumSize = Ui.Size(640, 0), BackColor = Color.Transparent };
+                notice.Location = Ui.At(28, y);
                 page.Controls.Add(notice);
-                y += notice.PreferredHeight + 18;
+                y += Ui.Units(notice.PreferredHeight) + 18;
             }
             dlssMode.Enabled = ChoiceValue(upscaleType) == "dlss";
             renderScale.Enabled = !dlssMode.Enabled;
@@ -476,7 +540,7 @@ namespace PlayroomNative
             if (dlssCapable && NvidiaIndicator.On())
             {
                 var hide = FlatButton(L.S("g.indicator"), AccentDark);
-                hide.SetBounds(28, y, 600, 34);
+                Ui.Place(hide, 28, y, 600, 34);
                 hide.Click += delegate { MessageBox.Show(this, L.S("g.indicator.how"), Text, MessageBoxButtons.OK, MessageBoxIcon.Information); };
                 tips.SetToolTip(hide, L.S("g.indicator.d"));
                 page.Controls.Add(hide);
@@ -504,20 +568,13 @@ namespace PlayroomNative
             padAutoAssign = Check("c.autoAssign", settings["padAutoAssign"] != "0");
             CheckRow(page, ref y, padAutoAssign, "c.autoAssign.d");
             triggerSlider = new TrackBar();
-            SliderRow(page, ref y, "c.triggers", triggerSlider, (int)Clamp(settings["triggerStrength"], 0, 100, 66), TriggerText, "c.triggers.d");
+            SliderRow(page, ref y, "c.triggers", triggerSlider, 100, (int)Clamp(settings["triggerStrength"], 0, 100, 66), TriggerText, "c.triggers.d");
             rumbleSlider = new TrackBar();
-            SliderRow(page, ref y, "c.vibration", rumbleSlider, (int)Clamp(settings["rumble"], 0, 100, 100), PercentText, "c.vibration.d");
+            SliderRow(page, ref y, "c.vibration", rumbleSlider, 100, (int)Clamp(settings["rumble"], 0, 100, 100), PercentText, "c.vibration.d");
             padHapticsSlider = new TrackBar();
-            SliderRow(page, ref y, "c.padHaptics", padHapticsSlider, (int)Clamp(settings["padHaptics"], 0, 100, 0), PercentText, "c.padHaptics.d");
+            SliderRow(page, ref y, "c.padHaptics", padHapticsSlider, 100, (int)Clamp(settings["padHaptics"], 0, 100, 0), PercentText, "c.padHaptics.d");
             tiltDegrees = Number(10, 90, 5, 0, Clamp(settings["tiltDegrees"], 10, 90, 45));
             Row(page, ref y, "c.tilt", tiltDegrees, 90, "c.tilt.d");
-            microphone = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
-            Field(microphone);
-            microphone.Items.Add(L.S("c.mic.default"));
-            foreach (var name in Microphones.Names()) microphone.Items.Add(name);
-            if (settings["microphone"].Length > 0 && !microphone.Items.Contains(settings["microphone"])) microphone.Items.Add(settings["microphone"]);
-            microphone.SelectedIndex = settings["microphone"].Length > 0 ? microphone.Items.IndexOf(settings["microphone"]) : 0;
-            Row(page, ref y, "c.mic", microphone, 380, "c.mic.d");
             sensitivity = Number(0.1m, 10m, 0.5m, 1, Clamp(settings["mouseSensitivity"], 0.1m, 10m, 4m));
             Row(page, ref y, "c.mouse", sensitivity, 90, "c.mouse.d");
             touchpad = Check("c.mouseTouch", settings["mouseTouchpad"] != "0");
@@ -530,6 +587,52 @@ namespace PlayroomNative
             Row(page, ref y, "c.mouseTiltStrength", gyroScale, 90, null);
             return page;
         }
+
+        Control BuildAudio()
+        {
+            var page = NewPage(L.S("nav.audio"));
+            int y = 70;
+            volumeSlider = new TrackBar();
+            SliderRow(page, ref y, "s.volume", volumeSlider, 100, (int)Clamp(settings["volume"], 0, 100, 100), PercentText, "s.volume.d");
+            speaker = Field(new DropBox(false));
+            Row(page, ref y, "s.speaker", speaker, 470, "s.speaker.d");
+            muteInBackground = Check("s.mute", settings["muteInBackground"] == "1");
+            CheckRow(page, ref y, muteInBackground, null);
+            padSpeakerSlider = new TrackBar();
+            SliderRow(page, ref y, "s.pad", padSpeakerSlider, 200, (int)Clamp(settings["padSpeaker"], 0, 200, 100), NormalText, "s.pad.d");
+            microphone = Field(new DropBox(false));
+            Row(page, ref y, "c.mic", microphone, 470, "c.mic.d");
+            FillAudioDevices(settings["speaker"], settings["microphone"]);
+            return page;
+        }
+
+        // Read again each time the page is shown, so a device that was plugged in meanwhile appears.
+        void FillAudioDevices(string chosenSpeaker, string chosenMicrophone)
+        {
+            FillDevices(speaker, new[] { new[] { "", DefaultText(AudioDevices.DefaultSpeaker()) } }, AudioDevices.Speakers(), chosenSpeaker);
+            FillDevices(microphone, new[] { new[] { "dualsense", L.S("c.mic.pad") }, new[] { "", DefaultText(AudioDevices.DefaultMicrophone()) } },
+                AudioDevices.Microphones(), chosenMicrophone);
+        }
+
+        static string DefaultText(string name)
+        {
+            return name == null ? L.S("c.mic.default") : L.F("s.default.now", name);
+        }
+
+        // A chosen device that is not there now stays in the list.
+        static void FillDevices(ComboBox box, string[][] first, List<string> names, string chosen)
+        {
+            var values = first.Select(entry => entry[0]).ToList();
+            box.Items.Clear();
+            foreach (var entry in first) box.Items.Add(entry[1]);
+            if (!values.Contains(chosen) && !names.Contains(chosen)) names.Add(chosen);
+            foreach (var name in names) { values.Add(name); box.Items.Add(name); }
+            box.Tag = values;
+            box.SelectedIndex = values.IndexOf(chosen);
+            box.DropDownWidth = Math.Max(box.Width, box.Items.Cast<string>().Max(text => TextRenderer.MeasureText(text, box.Font).Width) + SystemInformation.VerticalScrollBarWidth);
+        }
+
+        static string DeviceValue(ComboBox box) { return ((List<string>)box.Tag)[box.SelectedIndex]; }
 
         Control BuildTrophies()
         {
@@ -556,17 +659,17 @@ namespace PlayroomNative
                 return;
             }
             trophyNotice = Check("t.notice", settings["trophyNotice"] != "0");
-            trophyNotice.SetBounds(26, y, 760, 26);
+            Ui.Place(trophyNotice, 26, y, 760, 26);
             // Kept at once: the page is rebuilt each time it is shown.
             trophyNotice.CheckedChanged += delegate { settings["trophyNotice"] = trophyNotice.Checked ? "1" : "0"; };
             page.Controls.Add(trophyNotice);
             y += 36;
             int total = book.Trophies.Count, got = book.UnlockedCount;
-            var summary = new Label { Text = L.F("t.summary", got, total, total == 0 ? 0 : got * 100 / total), AutoSize = true, Font = new Font("Segoe UI Semibold", 13f), ForeColor = Color.White, BackColor = Color.Transparent, Location = new Point(28, y) };
+            var summary = new Label { Text = L.F("t.summary", got, total, total == 0 ? 0 : got * 100 / total), AutoSize = true, Font = Ui.Font("Segoe UI Semibold", 13f), ForeColor = Color.White, BackColor = Color.Transparent, Location = Ui.At(28, y) };
             page.Controls.Add(summary);
             y += 36;
             var bar = new Pane { BackColor = FieldBack };
-            bar.SetBounds(30, y, 520, 10);
+            Ui.Place(bar, 30, y, 520, 10);
             bar.Paint += (sender, e) =>
             {
                 using (var fill = new SolidBrush(Accent)) e.Graphics.FillRectangle(fill, 0, 0, total == 0 ? 0 : bar.Width * got / total, bar.Height);
@@ -577,7 +680,7 @@ namespace PlayroomNative
             foreach (var trophy in book.Trophies.OrderBy(t => t.Grade == 'P' ? 0 : 1).ThenBy(t => t.Id))
             {
                 var row = TrophyRow(trophy);
-                row.SetBounds(26, y, 760, 76);
+                Ui.Place(row, 26, y, 760, 76);
                 page.Controls.Add(row);
                 trophyRows[trophy.Id] = row;
                 y += 82;
@@ -612,9 +715,10 @@ namespace PlayroomNative
             {
                 var g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 bool got = trophy.Unlocked.HasValue, secret = trophy.Hidden && !got;
                 using (var back = new SolidBrush(got ? Color.FromArgb(28, 48, 92) : Color.FromArgb(20, 29, 54))) g.FillRectangle(back, 0, 0, row.Width, row.Height);
-                var iconRect = new Rectangle(6, 6, 64, 64);
+                var iconRect = Ui.Box(6, 6, 64, 64);
                 Image icon;
                 trophyIcons.TryGetValue(trophy.Id, out icon);
                 if (icon != null && !secret)
@@ -640,23 +744,23 @@ namespace PlayroomNative
                 }
                 var gradeColor = trophy.Grade == 'P' ? Color.FromArgb(190, 215, 240) : trophy.Grade == 'G' ? Color.FromArgb(240, 190, 40) :
                                  trophy.Grade == 'S' ? Color.FromArgb(200, 205, 215) : Color.FromArgb(205, 130, 70);
-                int right = row.Width - 170;
-                using (var dot = new SolidBrush(gradeColor)) g.FillEllipse(dot, right + 10, 12, 12, 12);
-                TextRenderer.DrawText(g, L.S("t." + trophy.Grade), rowFont, new Rectangle(right + 28, 8, 140, 20), gradeColor, TextFormatFlags.Left | TextFormatFlags.NoPrefix);
+                int right = Ui.Units(row.Width) - 170;
+                using (var dot = new SolidBrush(gradeColor)) g.FillEllipse(dot, Ui.Box(right + 10, 12, 12, 12));
+                TextRenderer.DrawText(g, L.S("t." + trophy.Grade), rowFont, Ui.Box(right + 28, 8, 140, 20), gradeColor, TextFormatFlags.Left | TextFormatFlags.NoPrefix);
                 var name = secret ? L.S("t.hidden") : trophy.Name;
                 var detail = secret ? L.S("t.hiddenDetail") : trophy.Detail;
-                TextRenderer.DrawText(g, name, rowTitleFont, new Rectangle(82, 8, right - 88, 24), Color.White, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, detail, rowFont, new Rectangle(82, 33, right - 88, 40), Muted, TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, name, rowTitleFont, Ui.Box(82, 8, right - 88, 24), Color.White, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, detail, rowFont, Ui.Box(82, 33, right - 88, 40), Muted, TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 string status;
                 if (got) status = L.F("t.unlocked", trophy.Unlocked.Value.ToString("d", CultureInfo.CurrentCulture));
                 else if (trophy.Target.HasValue && trophy.Target.Value > 1) status = Math.Min(trophy.Progress ?? 0, trophy.Target.Value) + " / " + trophy.Target.Value;
                 else status = L.S("t.locked");
-                TextRenderer.DrawText(g, status, rowFont, new Rectangle(right + 8, 32, 158, 20), got ? Good : Muted, TextFormatFlags.Left | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, status, rowFont, Ui.Box(right + 8, 32, 158, 20), got ? Good : Muted, TextFormatFlags.Left | TextFormatFlags.NoPrefix);
                 if (!got && trophy.Target.HasValue && trophy.Target.Value > 1)
                 {
                     var share = Math.Min(1.0, (trophy.Progress ?? 0) / (double)trophy.Target.Value);
-                    using (var track = new SolidBrush(FieldBack)) g.FillRectangle(track, right + 10, 56, 140, 6);
-                    using (var fill = new SolidBrush(Accent)) g.FillRectangle(fill, right + 10, 56, (int)(140 * share), 6);
+                    using (var track = new SolidBrush(FieldBack)) g.FillRectangle(track, Ui.Box(right + 10, 56, 140, 6));
+                    using (var fill = new SolidBrush(Accent)) g.FillRectangle(fill, Ui.Box(right + 10, 56, (int)(140 * share), 6));
                 }
             };
             return row;
@@ -691,7 +795,7 @@ namespace PlayroomNative
             record = Check("a.record", settings["record"] == "1");
             CheckRow(page, ref y, record, "a.record.d");
             var clearCache = FlatButton(L.S("a.cache"), FieldBack);
-            clearCache.SetBounds(28, y, 320, 32);
+            Ui.Place(clearCache, 28, y, 320, 32);
             clearCache.Click += delegate { ClearShaderCache(); };
             page.Controls.Add(clearCache);
             y += 40;
@@ -731,23 +835,23 @@ namespace PlayroomNative
             int y = 70;
             Action<string, Font, Color> add = (text, font, color) =>
             {
-                var label = new Label { Text = text, Font = font, ForeColor = color, AutoSize = true, MaximumSize = new Size(660, 0), BackColor = Color.Transparent };
-                label.Location = new Point(28, y);
+                var label = new Label { Text = text, Font = font, ForeColor = color, AutoSize = true, MaximumSize = Ui.Size(660, 0), BackColor = Color.Transparent };
+                label.Location = Ui.At(28, y);
                 page.Controls.Add(label);
-                y += label.PreferredHeight + 14;
+                y += Ui.Units(label.PreferredHeight) + 14;
             };
-            add(L.F("about.version", Version()), new Font("Segoe UI Semibold", 11f), Color.White);
+            add(L.F("about.version", Version()), Ui.Font("Segoe UI Semibold", 11f), Color.White);
             add(L.S("about.text"), Font, Muted);
-            add(L.S("upd.title"), new Font("Segoe UI Semibold", 11f), Color.White);
+            add(L.S("upd.title"), Ui.Font("Segoe UI Semibold", 11f), Color.White);
             // No network: the launcher only opens the releases page in the browser (Updater.cs).
-            var updateText = new Label { AutoSize = true, MaximumSize = new Size(660, 0), BackColor = Color.Transparent, ForeColor = Muted, Location = new Point(28, y) };
+            var updateText = new Label { Font = Font, AutoSize = true, MaximumSize = Ui.Size(660, 0), BackColor = Color.Transparent, ForeColor = Muted, Location = Ui.At(28, y) };
             updateText.Text = !Updater.Available ? (Updater.ManagedByRecompLauncher ? L.S("upd.recomp") : L.S("upd.source")) : L.F("upd.version", Updater.Current());
             page.Controls.Add(updateText);
-            y += updateText.PreferredHeight + 10;
+            y += Ui.Units(updateText.PreferredHeight) + 10;
             if (Updater.Available)
             {
                 var open = FlatButton(L.S("upd.check"), FieldBack);
-                open.SetBounds(28, y, 320, 32);
+                Ui.Place(open, 28, y, 320, 32);
                 open.Click += delegate
                 {
                     try { Updater.OpenPage(); }
@@ -756,20 +860,20 @@ namespace PlayroomNative
                 page.Controls.Add(open);
                 y += 46;
             }
-            add(L.S("about.credits"), new Font("Segoe UI Semibold", 11f), Color.White);
+            add(L.S("about.credits"), Ui.Font("Segoe UI Semibold", 11f), Color.White);
             add(L.S("about.creditList"), Font, Muted);
-            add(L.S("about.links"), new Font("Segoe UI Semibold", 11f), Color.White);
+            add(L.S("about.links"), Ui.Font("Segoe UI Semibold", 11f), Color.White);
             var link = new LinkLabel { Text = "github.com/" + Project.Repository, AutoSize = true, LinkColor = Color.FromArgb(120, 190, 255), ActiveLinkColor = Color.White, BackColor = Color.Transparent };
-            link.Location = new Point(28, y);
+            link.Location = Ui.At(28, y);
             link.LinkClicked += delegate { OpenUrl(Project.Page); };
             page.Controls.Add(link);
             y += 30;
             var original = new LinkLabel { Text = "github.com/KakaoXI/PlayroomNative", AutoSize = true, LinkColor = Color.FromArgb(120, 190, 255), ActiveLinkColor = Color.White, BackColor = Color.Transparent };
-            original.Location = new Point(28, y);
+            original.Location = Ui.At(28, y);
             original.LinkClicked += delegate { OpenUrl("https://github.com/KakaoXI/PlayroomNative"); };
             page.Controls.Add(original);
             y += 40;
-            add(L.S("about.license"), new Font("Segoe UI", 8.5f), Muted);
+            add(L.S("about.license"), Ui.Font("Segoe UI", 8.5f), Muted);
             return page;
         }
 
@@ -778,38 +882,38 @@ namespace PlayroomNative
         void LayoutPages()
         {
             if (sidebar == null) return;
-            var size = ClientSize;
-            sidebar.SetBounds(0, 0, SidebarWidth, size.Height);
+            var size = new Size(Ui.Units(ClientSize.Width), Ui.Units(ClientSize.Height));
+            Ui.Place(sidebar, 0, 0, SidebarWidth, size.Height);
             var languageLabel = sidebar.Controls["languageLabel"];
-            if (languageLabel != null) languageLabel.Location = new Point(22, size.Height - 112);
-            uiLanguage.SetBounds(20, size.Height - 88, SidebarWidth - 40, 26);
-            fullscreenButton.SetBounds(20, size.Height - 52, SidebarWidth - 40, 34);
+            if (languageLabel != null) languageLabel.Location = Ui.At(22, size.Height - 112);
+            Ui.Place(uiLanguage, 20, size.Height - 88, SidebarWidth - 40, 26);
+            Ui.Place(fullscreenButton, 20, size.Height - 52, SidebarWidth - 40, 34);
 
             int left = SidebarWidth + 32, top = 28;
             int width = Math.Min(size.Width - left - 32, 900);
-            card.SetBounds(left, top, width, size.Height - top * 2);
+            Ui.Place(card, left, top, width, size.Height - top * 2);
             foreach (var page in pages.Values.Where(p => p != home)) page.SetBounds(1, 1, card.Width - 2, card.Height - 2);
-            foreach (var row in trophyRows.Values) row.Width = Math.Max(520, trophiesPage.ClientSize.Width - 56);
+            foreach (var row in trophyRows.Values) row.Width = Math.Max(Ui.Px(520), trophiesPage.ClientSize.Width - Ui.Px(56));
 
-            home.SetBounds(SidebarWidth, 0, size.Width - SidebarWidth, size.Height);
-            int x = 48, w = Math.Min(home.Width - 96, 760);
+            Ui.Place(home, SidebarWidth, 0, size.Width - SidebarWidth, size.Height);
+            int x = 48, w = Math.Min(size.Width - SidebarWidth - 96, 760);
             int y = Math.Max(36, (size.Height - 640) / 2 + 36);
-            homeTitle.Location = new Point(x - 4, y);
-            homeSubtitle.Location = new Point(x, y + 66);
-            play.SetBounds(x, y + 118, 300, 72);
-            status.SetBounds(x, y + 202, w, 44);
-            dumpBoxPanel.SetBounds(x, y + 252, w, 76);
+            homeTitle.Location = Ui.At(x - 4, y);
+            homeSubtitle.Location = Ui.At(x, y + 66);
+            Ui.Place(play, x, y + 118, 300, 72);
+            Ui.Place(status, x, y + 202, w, 44);
+            Ui.Place(dumpBoxPanel, x, y + 252, w, 76);
             int buttons = 96 + 70 + 120 + 30;
-            dumpBox.SetBounds(14, 34, Math.Max(120, w - 28 - buttons), 26);
-            folderButton.SetBounds(dumpBox.Right + 8, 32, 96, 30);
-            zarButton.SetBounds(folderButton.Right + 6, 32, 70, 30);
-            convert.SetBounds(zarButton.Right + 6, 32, 120, 30);
-            savesButton.SetBounds(x, y + 340, 140, 34);
-            logsButton.SetBounds(x + 150, y + 340, 140, 34);
-            prepareButton.SetBounds(x + 300, y + 340, 220, 34);
-            gpuInfo.SetBounds(x, y + 388, w, 64);
-            padsPanel.SetBounds(x, y + 462, Math.Min(w, 620), 112);
-            padsText.SetBounds(14, 36, padsPanel.Width - 28, 72);
+            Ui.Place(dumpBox, 14, 34, Math.Max(120, w - 28 - buttons), 26);
+            Ui.Place(folderButton, Ui.Units(dumpBox.Right) + 8, 32, 96, 30);
+            Ui.Place(zarButton, Ui.Units(folderButton.Right) + 6, 32, 70, 30);
+            Ui.Place(convert, Ui.Units(zarButton.Right) + 6, 32, 120, 30);
+            Ui.Place(savesButton, x, y + 340, 140, 34);
+            Ui.Place(logsButton, x + 150, y + 340, 140, 34);
+            Ui.Place(prepareButton, x + 300, y + 340, 220, 34);
+            Ui.Place(gpuInfo, x, y + 388, w, 64);
+            Ui.Place(padsPanel, x, y + 462, Math.Min(w, 620), 112);
+            Ui.Place(padsText, 14, 36, Ui.Units(padsPanel.Width) - 28, 72);
         }
 
         static string Tip(int index)
@@ -822,7 +926,7 @@ namespace PlayroomNative
             if (padsText == null || padsText.IsDisposed) return;
             tipIndex = (tipIndex + 1) % TipCount;
             padsText.Text = Tip(tipIndex);
-            padsText.Left = 14 + 60;
+            padsText.Left = Ui.Px(14 + 60);
             tipSlideStep = 0;
             tipSlide.Start();
             tipTimer.Stop();   // a click restarts the eight seconds
@@ -841,6 +945,7 @@ namespace PlayroomNative
                 pair.Value.BackColor = selected ? Color.FromArgb(150, 0, 112, 243) : Color.Transparent;
             }
             if (id == "home") RefreshStatus();
+            if (id == "audio") FillAudioDevices(DeviceValue(speaker), DeviceValue(microphone));
             if (id == "trophies") { FillTrophies(); LayoutPages(); }
         }
 
@@ -861,47 +966,49 @@ namespace PlayroomNative
         Pane NewPage(string title)
         {
             var page = new Pane { BackColor = CardBack, AutoScroll = true };
-            var heading = new Label { Text = title, AutoSize = true, Font = new Font("Segoe UI Semibold", 18f), ForeColor = Color.White, BackColor = Color.Transparent, Location = new Point(24, 18) };
+            var heading = new Label { Text = title, AutoSize = true, Font = Ui.Font("Segoe UI Semibold", 18f), ForeColor = Color.White, BackColor = Color.Transparent, Location = Ui.At(24, 18) };
             page.Controls.Add(heading);
             return page;
         }
 
         void Row(Control page, ref int y, string labelKey, Control control, int width, string descriptionKey)
         {
-            var label = new Label { Text = L.S(labelKey), AutoSize = false, ForeColor = Color.White, BackColor = Color.Transparent, Font = new Font("Segoe UI Semibold", 10f) };
-            label.SetBounds(28, y + 4, 250, 22);
+            var label = new Label { Text = L.S(labelKey), AutoSize = false, ForeColor = Color.White, BackColor = Color.Transparent, Font = Ui.Font("Segoe UI Semibold", 10f) };
+            int lines = Math.Max(22, Ui.Units(label.GetPreferredSize(Ui.Size(256, 0)).Height));   // a long name takes two
+            Ui.Place(label, 28, y + 4, 256, lines);
             page.Controls.Add(label);
-            control.SetBounds(290, y, width, control.Height);
+            Ui.Place(control, 290, y, width, Ui.Units(control.Height));
             page.Controls.Add(control);
-            y += Math.Max(32, control.Height + 8);
-            y = Description(page, y, descriptionKey, 290) + 10;
+            int below = y + 4 + lines;
+            y += Math.Max(32, Ui.Units(control.Height) + 8);
+            y = Math.Max(below, Description(page, y, descriptionKey, 290)) + 10;
         }
 
         void CheckRow(Control page, ref int y, CheckBox box, string descriptionKey)
         {
-            box.SetBounds(26, y, 760, 26);
+            Ui.Place(box, 26, y, 760, 26);
             page.Controls.Add(box);
             y += 28;
             y = Description(page, y, descriptionKey, 46) + 10;
         }
 
-        void SliderRow(Control page, ref int y, string labelKey, TrackBar slider, int value, Func<int, string> text, string descriptionKey)
+        void SliderRow(Control page, ref int y, string labelKey, TrackBar slider, int most, int value, Func<int, string> text, string descriptionKey)
         {
-            var label = new Label { Text = L.S(labelKey), AutoSize = false, ForeColor = Color.White, BackColor = Color.Transparent, Font = new Font("Segoe UI Semibold", 10f) };
-            label.SetBounds(28, y + 4, 250, 22);
+            var label = new Label { Text = L.S(labelKey), AutoSize = false, ForeColor = Color.White, BackColor = Color.Transparent, Font = Ui.Font("Segoe UI Semibold", 10f) };
+            Ui.Place(label, 28, y + 4, 250, 22);
             page.Controls.Add(label);
             slider.AutoSize = false;
             slider.BackColor = CardBack;
             slider.Minimum = 0;
-            slider.Maximum = 100;
-            slider.TickFrequency = 10;
+            slider.Maximum = most;
+            slider.TickFrequency = most / 10;
             slider.SmallChange = 1;
             slider.LargeChange = 10;
-            slider.Value = Math.Max(0, Math.Min(100, value));
-            slider.SetBounds(284, y - 2, 300, 30);
+            slider.Value = Math.Max(0, Math.Min(most, value));
+            Ui.Place(slider, 284, y - 2, 300, 30);
             page.Controls.Add(slider);
-            var shown = new Label { Text = text(slider.Value), AutoSize = false, ForeColor = Color.White, BackColor = Color.Transparent, Font = new Font("Segoe UI Semibold", 10f) };
-            shown.SetBounds(592, y + 4, 180, 22);
+            var shown = new Label { Text = text(slider.Value), AutoSize = false, ForeColor = Color.White, BackColor = Color.Transparent, Font = Ui.Font("Segoe UI Semibold", 10f) };
+            Ui.Place(shown, 592, y + 4, 180, 22);
             page.Controls.Add(shown);
             slider.ValueChanged += delegate { shown.Text = text(slider.Value); };
             y += 34;
@@ -911,10 +1018,10 @@ namespace PlayroomNative
         int Description(Control page, int y, string key, int x)
         {
             if (key == null) return y;
-            var text = new Label { Text = L.S(key), AutoSize = true, MaximumSize = new Size(Math.Max(300, 780 - x), 0), ForeColor = Muted, BackColor = Color.Transparent, Font = new Font("Segoe UI", 8.75f) };
-            text.Location = new Point(x, y - 4);
+            var text = new Label { Text = L.S(key), AutoSize = true, MaximumSize = Ui.Size(Math.Max(300, 780 - x), 0), ForeColor = Muted, BackColor = Color.Transparent, Font = Ui.Font("Segoe UI", 8.75f) };
+            text.Location = Ui.At(x, y - 4);
             page.Controls.Add(text);
-            return y - 4 + text.PreferredHeight;
+            return y - 4 + Ui.Units(text.PreferredHeight);
         }
 
         static T Field<T>(T control) where T : Control
@@ -932,7 +1039,7 @@ namespace PlayroomNative
 
         ComboBox Choice(string[][] choices, string key, bool editable)
         {
-            var box = Field(new ComboBox { DropDownStyle = editable ? ComboBoxStyle.DropDown : ComboBoxStyle.DropDownList });
+            var box = Field(new DropBox(editable));
             foreach (var choice in choices) box.Items.Add(L.S(choice[1]));
             var current = settings[key].Trim();
             int selected = -1;
@@ -955,7 +1062,7 @@ namespace PlayroomNative
 
         CheckBox Check(string key, bool value)
         {
-            return new CheckBox { Text = L.S(key), Checked = value, ForeColor = Color.White, BackColor = Color.Transparent, FlatStyle = FlatStyle.Standard, Font = new Font("Segoe UI Semibold", 10f) };
+            return new CheckBox { Text = L.S(key), Checked = value, ForeColor = Color.White, BackColor = Color.Transparent, FlatStyle = FlatStyle.Standard, Font = Ui.Font("Segoe UI Semibold", 10f) };
         }
 
         static NumericUpDown Number(decimal min, decimal max, decimal step, int decimals, decimal value)
@@ -967,7 +1074,7 @@ namespace PlayroomNative
 
         Button FlatButton(string text, Color back)
         {
-            var button = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = Color.White, Cursor = Cursors.Hand, Font = new Font("Segoe UI Semibold", 9.5f) };
+            var button = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = Color.White, Cursor = Cursors.Hand, Font = Ui.Font("Segoe UI Semibold", 9.5f) };
             button.FlatAppearance.BorderSize = 0;
             button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, 0.25f);
             return button;
@@ -983,6 +1090,11 @@ namespace PlayroomNative
         static string PercentText(int value)
         {
             return value == 0 ? L.S("pct.off") : value + "%";
+        }
+
+        static string NormalText(int value)
+        {
+            return value == 100 ? L.F("pct.normal", value) : PercentText(value);
         }
 
         static string TriggerText(int value)
@@ -1045,7 +1157,11 @@ namespace PlayroomNative
             settings["mouseGyroScale"] = gyroScale.Value.ToString("0.0", CultureInfo.InvariantCulture);
             settings["touchKey"] = ChoiceValue(touchKey);
             settings["stickGyro"] = stickGyro.Checked ? "1" : "0";
-            settings["microphone"] = microphone.SelectedIndex > 0 ? (string)microphone.SelectedItem : "";
+            settings["volume"] = volumeSlider.Value.ToString(CultureInfo.InvariantCulture);
+            settings["speaker"] = DeviceValue(speaker);
+            settings["muteInBackground"] = muteInBackground.Checked ? "1" : "0";
+            settings["padSpeaker"] = padSpeakerSlider.Value.ToString(CultureInfo.InvariantCulture);
+            settings["microphone"] = DeviceValue(microphone);
             settings["rumble"] = rumbleSlider.Value.ToString(CultureInfo.InvariantCulture);
             settings["padHaptics"] = padHapticsSlider.Value.ToString(CultureInfo.InvariantCulture);
             settings["triggerStrength"] = triggerSlider.Value.ToString(CultureInfo.InvariantCulture);
@@ -1125,14 +1241,14 @@ namespace PlayroomNative
         void ConvertHere()
         {
             var dialog = new Form { Text = L.S("convert.title"), FormBorderStyle = FormBorderStyle.FixedDialog, ControlBox = false,
-                StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(560, 320), Font = new Font("Segoe UI", 9f), BackColor = CardBack, ForeColor = Color.White };
+                StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.None, ClientSize = Ui.Size(560, 320), Font = Ui.Font("Segoe UI", 9f), BackColor = CardBack, ForeColor = Color.White };
             var bar = new ProgressBar { Maximum = 1000 };
-            bar.SetBounds(12, 12, 536, 22);
+            Ui.Place(bar, 12, 12, 536, 22);
             var lines = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = FieldBack, ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
-            lines.SetBounds(12, 44, 536, 226);
+            Ui.Place(lines, 12, 44, 536, 226);
             var done = FlatButton(L.S("ui.close"), Accent);
             done.Enabled = false;
-            done.SetBounds(448, 280, 100, 30);
+            Ui.Place(done, 448, 280, 100, 30);
             done.Click += delegate { dialog.Close(); };
             dialog.Controls.AddRange(new Control[] { bar, lines, done });
             Action<string> add = text => dialog.BeginInvoke((MethodInvoker)delegate { lines.AppendText(text + System.Environment.NewLine); });

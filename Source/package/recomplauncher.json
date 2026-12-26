@@ -272,6 +272,44 @@
       "defaults": { "touchKey": "Left Alt" }
     },
     {
+      "id": "volume",
+      "label": "Volume",
+      "help": "Music, voices and effects in percent, without the controller's own speaker. While playing: F5 quieter, F6 louder, F8 mute.",
+      "group": "Audio",
+      "slider": { "key": "volume", "min": 0, "max": 100, "step": 5, "format": "%.0f" },
+      "defaults": { "volume": "100" }
+    },
+    {
+      "id": "padspeaker",
+      "label": "Controller's speaker",
+      "help": "The sounds that come from the DualSense itself, in percent. With other controllers they play on your speakers, at this volume. Over 100% loud sounds can distort.",
+      "group": "Audio",
+      "slider": { "key": "padSpeaker", "min": 0, "max": 200, "step": 10, "format": "%.0f" },
+      "defaults": { "padSpeaker": "100" }
+    },
+    {
+      "id": "muteinbackground",
+      "label": "Silent while another window is in front",
+      "help": "The game goes on without sound while you use another window.",
+      "group": "Audio",
+      "choices": [
+        { "label": "Off", "set": { "muteInBackground": "0" } },
+        { "label": "On", "set": { "muteInBackground": "1" } }
+      ],
+      "defaults": { "muteInBackground": "0" }
+    },
+    {
+      "id": "microphone",
+      "label": "Microphone",
+      "help": "The game asks you to blow into it in a few places. The DualSense's own microphone works while it is connected by USB, not over Bluetooth. The launcher's Audio page offers every device.",
+      "group": "Audio",
+      "choices": [
+        { "label": "DualSense, or else the Windows default", "set": { "microphone": "dualsense" } },
+        { "label": "Windows default", "set": { "microphone": "" } }
+      ],
+      "defaults": { "microphone": "dualsense" }
+    },
+    {
       "id": "vibration",
       "label": "Vibration strength",
       "help": "Controller vibration and haptics in percent (100 = as the game asks).",

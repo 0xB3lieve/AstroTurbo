@@ -1,0 +1,1660 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/slowLog.cpp b/core/kyty/graphics/host_gpu/renderer/slowLog.cpp
+index be33d6cdb732ce92c19beed9e7e5ae5765d79c15..24fd693edec59571709d2a7b466939b9ec688e7d 100644
+--- a/core/kyty/graphics/host_gpu/renderer/slowLog.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/slowLog.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include "graphics/host_gpu/renderer/slowLog.h"
+ 
+ #include "common/debugCounters.h"
+@@ -18,6 +19,7 @@
+ #include <filesystem>
+ #include <ctime>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -140,6 +142,73 @@ State& Get() {
+ 	return GetProcessIoCounters(GetCurrentProcess(), &io) != 0 ? static_cast<double>(io.ReadTransferCount) * 1e-6 : 0.0;
+ }
+ 
++// The small pictures of the last seconds, for the moment when the player marks something, and what flickers in them: parts of
++// the screen that look different for one picture while the ones before and after it are alike. That also finds what goes wrong
++// on the graphics card. A picture that is the same as the last one, because the frame was shown twice, does not count.
++class Film {
++public:
++	static constexpr size_t Kept = 480, Across = SlowPicture::Width / 8, Down = SlowPicture::Height / 8, Parts = Across * Down;
++	struct Flicker {
++		uint32_t parts = 0, off = 0, x = 0, y = 0; // how many parts, by how much at most (of 255), and where, in % of the screen
++	};
++
++	Flicker Add(const uint8_t* rgba) {
++		if (m_pictures == nullptr) m_pictures = std::make_unique_for_overwrite<uint8_t[]>(Kept * SlowPicture::Bytes);
++		auto& now = m_means[(m_count + 1) % 3];
++		Means(rgba, now);
++		const auto &middle = m_means[m_count % 3], &before = m_means[(m_count + 2) % 3];
++		if (m_count != 0 && now == middle) return {};
++		std::memcpy(To(m_count), rgba, SlowPicture::Bytes);
++		if (++m_count < 3) return {};
++		Flicker  found;
++		uint64_t x = 0, y = 0;
++		for (size_t i = 0; i < Parts; ++i) {
++			int most = 0;
++			for (size_t c = 0; c < 3; ++c) {
++				const int a = before[i * 3 + c], b = middle[i * 3 + c], n = now[i * 3 + c];
++				if ((b > a) != (b > n)) continue;
++				const int least = std::min(std::abs(b - a), std::abs(b - n));
++				if (std::abs(a - n) * 3 < least) most = std::max(most, least);
++			}
++			if (most < From * 64) continue;
++			++found.parts, x += i % Across, y += i / Across;
++			found.off = std::max(found.off, static_cast<uint32_t>(most / 64));
++		}
++		if (found.parts != 0) found.x = static_cast<uint32_t>((x * 100 / found.parts + 50) / Across), found.y = static_cast<uint32_t>((y * 100 / found.parts + 50) / Down);
++		return found;
++	}
++	// The last three pictures side by side: before, the one that differs, after.
++	[[nodiscard]] std::vector<uint8_t> Three() const {
++		std::vector<uint8_t> all(SlowPicture::Bytes * 3);
++		constexpr size_t     Row = SlowPicture::Width * 4;
++		for (size_t p = 0; p < 3; ++p)
++			for (size_t y = 0; y < SlowPicture::Height; ++y) std::memcpy(all.data() + (y * 3 + p) * Row, At(m_count - 3 + p) + y * Row, Row);
++		return all;
++	}
++	[[nodiscard]] const uint8_t* At(size_t picture) const { return m_pictures.get() + picture % Kept * SlowPicture::Bytes; }
++	[[nodiscard]] size_t         Begin() const { return m_count > Kept ? m_count - Kept : 0; }
++	[[nodiscard]] size_t         End() const { return m_count; }
++
++private:
++	static constexpr int From = 24; // of 255: a part counts as different from here on
++	using Mean = std::array<uint16_t, Parts * 3>; // sums over 8x8 pixels
++	[[nodiscard]] uint8_t* To(size_t picture) { return m_pictures.get() + picture % Kept * SlowPicture::Bytes; }
++	static void Means(const uint8_t* rgba, Mean& to) {
++		to.fill(0);
++		for (size_t y = 0; y < Down * 8; ++y)
++			for (size_t x = 0; x < Across; ++x) {
++				const auto* p = rgba + (y * SlowPicture::Width + x * 8) * 4;
++				auto*       t = to.data() + (y / 8 * Across + x) * 3;
++				uint32_t    r = 0, g = 0, b = 0;
++				for (size_t i = 0; i < 8; ++i) r += p[i * 4], g += p[i * 4 + 1], b += p[i * 4 + 2];
++				t[0] = static_cast<uint16_t>(t[0] + r), t[1] = static_cast<uint16_t>(t[1] + g), t[2] = static_cast<uint16_t>(t[2] + b);
++			}
++	}
++	std::unique_ptr<uint8_t[]> m_pictures;
++	std::array<Mean, 3>        m_means {};
++	size_t                     m_count = 0;
++};
++
+ // Where the game's main thread and the thread that executes draws are, twenty times a second, and every millisecond while a
+ // frame takes too long. Each look stops the thread for a few microseconds. The game's functions are named by their address in
+ // its program, those of libraries by name and address. Every ten seconds the log gets the places seen most.
+@@ -175,8 +244,10 @@ private:
+ 		m_draws.name = "draw thread";
+ 		m_record.name = "recording thread", m_commands.name = "command thread", m_copies.name = "copy thread";
+ 		const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+-		auto         report = std::chrono::steady_clock::now() - std::chrono::seconds(8), look = report, flush = report;
+-		uint32_t     slow_frame = 0;
++		auto         report = std::chrono::steady_clock::now() - std::chrono::seconds(8), look = report, flush = report, notes = report;
++		uint32_t     slow_frame = 0, frozen = 0;
++		Settings();
++		StartPictures();
+ 		for (;;) {
+ 			LARGE_INTEGER due;
+ 			due.QuadPart = -10'000; // 1 ms
+@@ -196,7 +267,18 @@ private:
+ 				SlowFrame();
+ 				slow_frame = 0;
+ 			}
+-			Picture(now);
++			if (allowed != 0 && frozen != frame + 1 && Now() - g_last_frame.load(std::memory_order_relaxed) > 5'000'000'000) {
++				frozen = frame + 1;
++				Line(now, "FREEZE: no new picture for 5 s");
++				SlowFrame();
++				Threads(now);
++				Memory(now);
++				flush = {};
++			}
++			if (now - notes >= std::chrono::milliseconds(200)) {
++				notes = now;
++				Notes(now);
++			}
+ 			if (now - flush >= std::chrono::seconds(2)) {
+ 				flush = now;
+ 				std::fflush(m_file); // here, so that no thread of the game waits for the disk
+@@ -209,52 +291,143 @@ private:
+ 			if (now - report >= std::chrono::seconds(10)) {
+ 				report = now;
+ 				Threads(now);
++				Memory(now);
+ 				for (auto* thread: Watch()) Report(*thread);
+ 			}
+ 		}
+ 	}
+ 
+-	// Ten seconds without one, or two seconds after the last one when something happened.
+-	void Picture(std::chrono::steady_clock::time_point now) {
+-		if (!m_pictures_started) {
+-			m_pictures_started = true;
+-			const char* wanted = std::getenv("KYTY_SLOW_LOG_PICTURES");
+-			if (wanted != nullptr && *wanted == '0') return;
+-			const char* log = std::getenv("KYTY_SLOW_LOG");
+-			m_pictures      = std::filesystem::path(reinterpret_cast<const char8_t*>(log)).replace_extension();
+-			m_pictures += "_pictures";
+-			std::error_code error;
+-			std::filesystem::create_directories(m_pictures, error);
+-			if (error) m_pictures.clear();
++	[[nodiscard]] double Seconds(std::chrono::steady_clock::time_point now) const { return std::chrono::duration<double>(now - m_start).count(); }
++	void Line(std::chrono::steady_clock::time_point now, const std::string& text) { std::fputs(fmt::format("{:8.1f} s  {}\n", Seconds(now), text).c_str(), m_file); }
++
++	// What this run was started with, without folders.
++	void Settings() {
++		std::string text;
++		if (auto* all = GetEnvironmentStringsA(); all != nullptr) {
++			for (const auto* one = all; *one != '\0'; one += std::strlen(one) + 1) {
++				const std::string_view setting(one);
++				if (!setting.starts_with("KYTY_") && !setting.starts_with("ANYPS5_") && !setting.starts_with("PLAYROOM_")) continue;
++				if (setting.size() < 200 && setting.find_first_of("\\/") == std::string_view::npos) text += fmt::format("{}{}", text.empty() ? "" : " ", setting);
++			}
++			FreeEnvironmentStringsA(all);
+ 		}
+-		if (m_pictures.empty()) return;
+-		if (m_picture_asked) {
+-			const auto pixels = SlowPicture::Take();
+-			if (pixels.empty()) return;
+-			m_picture_asked = false;
+-			const auto jpeg = SlowPicture::Jpeg(pixels, SlowPicture::Width, SlowPicture::Height);
+-			if (auto* file = std::fopen((m_pictures / (m_picture_name + ".jpg")).string().c_str(), "wb"); file != nullptr) {
+-				std::fwrite(jpeg.data(), 1, jpeg.size(), file);
+-				std::fclose(file);
++		Line(std::chrono::steady_clock::now(), "settings: " + text);
++	}
++
++	// What other libraries have to say, each in a variable of its own: a new text is a new line. The player's mark also keeps the last seconds.
++	void Notes(std::chrono::steady_clock::time_point now) {
++		for (auto& note: m_notes) {
++			char       text[4096] {};
++			const auto length = GetEnvironmentVariableA(note.first, text, sizeof(text));
++			if (length == 0 || length >= sizeof(text) || note.second == text) continue;
++			note.second = text;
++			if (&note != &m_notes[0]) {
++				Line(now, note.second);
++				continue;
+ 			}
+-			return;
++			m_mark.store(true, std::memory_order_relaxed);
+ 		}
+-		const auto since  = now - m_picture;
+-		const bool moment = g_moment.load(std::memory_order_relaxed) != 0;
+-		if (since < std::chrono::seconds(moment ? 2 : 10) || !SlowPicture::Want()) return;
+-		g_moment.store(0, std::memory_order_relaxed);
+-		m_picture       = now;
+-		m_picture_asked = true;
+-		const auto start = std::chrono::system_clock::now() - (std::chrono::steady_clock::now() - m_start);
++	}
++
++	void Memory(std::chrono::steady_clock::time_point now) {
++		PROCESS_MEMORY_COUNTERS_EX game {};
++		MEMORYSTATUSEX             all {};
++		all.dwLength = sizeof(all);
++		if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&game), sizeof(game)) == 0 || GlobalMemoryStatusEx(&all) == 0) return;
++		const auto  gb   = [](uint64_t bytes) { return static_cast<double>(bytes) * 1e-9; };
++		std::string text = fmt::format("memory: game {:.2f} GB, {:.2f} of it its own; {:.1f} of {:.1f} GB free", gb(game.WorkingSetSize), gb(game.PrivateUsage), gb(all.ullAvailPhys), gb(all.ullTotalPhys));
++		uint64_t used = 0, budget = 0;
++		if (SlowPicture::CardMemory(used, budget)) text += fmt::format("; graphics card {:.2f} GB used, may use {:.2f}", gb(used), gb(budget));
++		if (const auto flickers = m_flickers.load(std::memory_order_relaxed); flickers != 0) text += fmt::format("; {} pictures flickered so far", flickers);
++		if (const auto missed = SlowPicture::g_missed.load(std::memory_order_relaxed); missed != 0) text += fmt::format("; {} pictures not looked at", missed);
++		Line(now, text);
++	}
++
++	[[nodiscard]] std::string Name(std::chrono::steady_clock::time_point now, const char* end) {
+ 		if (m_run.empty()) {
+-			const auto clock = std::chrono::system_clock::to_time_t(std::chrono::time_point_cast<std::chrono::system_clock::duration>(start));
++			const auto clock = std::chrono::system_clock::to_time_t(std::chrono::time_point_cast<std::chrono::system_clock::duration>(std::chrono::system_clock::now() - (std::chrono::steady_clock::now() - m_start)));
+ 			char       when[32] {};
+ 			std::strftime(when, sizeof(when), "%m%d-%H%M%S", std::localtime(&clock));
+ 			m_run = when;
+ 		}
+-		const auto seconds = std::chrono::duration<double>(now - m_start).count();
+-		m_picture_name     = fmt::format("{}_{:07.1f}s{}", m_run, seconds, moment ? "_slow" : "");
+-		std::fputs(fmt::format("{:8.1f} s  picture {}\n", seconds, m_picture_name).c_str(), m_file);
++		return fmt::format("{}_{:07.1f}s{}", m_run, Seconds(now), end);
++	}
++	void Save(const std::string& name, const uint8_t* rgba, uint32_t width) {
++		const auto jpeg = SlowPicture::Jpeg(rgba, width, SlowPicture::Height);
++		if (auto* file = std::fopen((m_pictures / name).string().c_str(), "wb"); file != nullptr) {
++			std::fwrite(jpeg.data(), 1, jpeg.size(), file);
++			std::fclose(file);
++		}
++	}
++
++	// The frames' pictures have a thread of their own that runs only where nothing else wants to: the game must not wait for it.
++	void StartPictures() {
++		const auto off = [](const char* name) { const char* value = std::getenv(name); return value != nullptr && *value == '0'; };
++		if (off("KYTY_SLOW_LOG_PICTURES")) return;
++		m_pictures = std::filesystem::path(reinterpret_cast<const char8_t*>(std::getenv("KYTY_SLOW_LOG"))).replace_extension();
++		m_pictures += "_pictures";
++		std::error_code error;
++		std::filesystem::create_directories(m_pictures, error);
++		if (error) return;
++		m_film_on = !off("KYTY_SLOW_LOG_FILM"); // 0: only the single pictures
++		std::thread([this] {
++			SetThreadDescription(GetCurrentThread(), L"kytySlowFilm");
++			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++			for (;; Sleep(4)) Pictures(std::chrono::steady_clock::now());
++		}).detach();
++	}
++	// One is written ten seconds after the last one, or after two when something happened; three when something flickers; those of
++	// the last seconds, one at a time, when the player has marked something.
++	void Pictures(std::chrono::steady_clock::time_point now) {
++		if (m_mark.exchange(false, std::memory_order_relaxed)) {
++			if (m_kept != nullptr || !m_film_on) {
++				Line(now, "MARK by the player");
++			} else {
++				const auto name = Name(now, "_mark.mjpeg");
++				m_kept          = std::exchange(m_film, std::make_unique<Film>());
++				m_kept_next     = m_kept->Begin();
++				m_kept_file     = std::fopen((m_pictures / name).string().c_str(), "wb");
++				Line(now, fmt::format("MARK by the player, {} pictures before it in {}", m_kept->End() - m_kept->Begin(), name));
++			}
++		}
++		const bool moment = g_moment.load(std::memory_order_relaxed) != 0;
++		bool       due    = now - m_picture >= std::chrono::seconds(moment ? 2 : 10);
++		SlowPicture::Want(m_film_on || due);
++		while (const auto* picture = SlowPicture::Oldest()) {
++			if (due) {
++				due       = false;
++				m_picture = now;
++				g_moment.store(0, std::memory_order_relaxed);
++				const auto name = Name(now, moment ? "_slow" : "");
++				Save(name + ".jpg", picture, SlowPicture::Width);
++				Line(now, "picture " + name);
++			}
++			if (m_film_on) Look(now, m_film->Add(picture));
++			SlowPicture::Release();
++		}
++		if (m_kept == nullptr) return;
++		if (m_kept_file != nullptr && m_kept_next < m_kept->End()) {
++			const auto jpeg = SlowPicture::Jpeg(m_kept->At(m_kept_next++), SlowPicture::Width, SlowPicture::Height);
++			std::fwrite(jpeg.data(), 1, jpeg.size(), m_kept_file);
++			return;
++		}
++		if (m_kept_file != nullptr) std::fclose(m_kept_file);
++		m_kept.reset();
++	}
++	void Look(std::chrono::steady_clock::time_point now, const Film::Flicker& found) {
++		if (found.parts < 3 || found.parts * found.off < 200) return; // less: small lights that blink, small things that move fast
++		++m_flickers;
++		if (now - m_flicker < std::chrono::milliseconds(500)) return; // the others are only counted
++		std::string saved;
++		if (now - m_flicker_saved >= std::chrono::seconds(2) && m_flicker_pictures < 300) {
++			++m_flicker_pictures;
++			m_flicker_saved = now;
++			saved           = Name(now, "_flicker.jpg");
++			Save(saved, m_film->Three().data(), SlowPicture::Width * 3);
++			saved = ", picture " + saved;
++		}
++		m_flicker = now;
++		Line(now, fmt::format("FLICKER on the screen: {} of {} parts different for one picture, by up to {} of 255, around {}% {}%{}", found.parts, Film::Parts, found.off, found.x, found.y, saved));
+ 	}
+ 
+ 	[[nodiscard]] std::array<Watched*, 5> Watch() { return {&m_main, &m_draws, &m_record, &m_commands, &m_copies}; }
+@@ -500,12 +673,19 @@ private:
+ 	std::vector<uint8_t>                       m_stack = std::vector<uint8_t>(24576);
+ 	std::unordered_map<HMODULE, std::string>   m_libraries;
+ 	std::filesystem::path                      m_pictures;
+-	std::string                                m_picture_name, m_run;
++	std::string                                m_run;
+ 	std::chrono::steady_clock::time_point      m_picture {};
+-	bool                                       m_pictures_started = false, m_picture_asked = false;
+ 	std::unordered_map<DWORD, Known>           m_known;
+ 	uint64_t                                   m_stamp = 0;
+ 	Watched                                    m_main, m_draws, m_record, m_commands, m_copies;
++	std::unique_ptr<Film>                      m_film = std::make_unique<Film>(), m_kept; // of the last seconds, and of those before the player's mark
++	std::FILE*                                 m_kept_file = nullptr;
++	size_t                                     m_kept_next = 0, m_flicker_pictures = 0;
++	std::atomic<uint32_t>                      m_flickers {0};
++	bool                                       m_film_on   = false;
++	std::atomic<bool>                          m_mark {false};
++	std::chrono::steady_clock::time_point      m_flicker {}, m_flicker_saved {};
++	std::array<std::pair<const char*, std::string>, 4> m_notes {{{"ANYPS5_LOG_MARK", {}}, {"ANYPS5_LOG_FLICKER", {}}, {"ANYPS5_LOG_SOUND", {}}, {"ANYPS5_LOG_STEPS", {}}}};
+ 	std::pair<uintptr_t, uintptr_t>            m_engine {};
+ };
+ #else
+diff --git a/core/kyty/graphics/host_gpu/renderer/slowPicture.cpp b/core/kyty/graphics/host_gpu/renderer/slowPicture.cpp
+index 60eb9347bab2c891d0475c86884f1f15d0dad582..7285e4986865763e4c7bb991e9f4702231cc8eaf 100644
+--- a/core/kyty/graphics/host_gpu/renderer/slowPicture.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/slowPicture.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include "graphics/host_gpu/renderer/slowPicture.h"
+ 
+ #include "graphics/host_gpu/graphicContext.h"
+@@ -7,23 +8,19 @@
+ #include <array>
+ #include <cmath>
+ #include <cstring>
+-#include <mutex>
+ 
+ namespace Libs::Graphics::SlowPicture {
+ 
+ namespace {
+ 
+-constexpr size_t Bytes = size_t {Width} * Height * 4;
+-
+ struct State {
+ 	VulkanImage          image;
+ 	vk::Buffer           buffer;
+ 	VmaAllocation        allocation = nullptr;
+-	const void*          mapped     = nullptr;
+-	uint64_t             tick       = 0;
++	const uint8_t*       mapped     = nullptr;
+ 	bool                 broken     = false;
+-	std::mutex           mutex;
+-	std::vector<uint8_t> pixels;
++	uint32_t             next = 0, oldest = 0; // the slot of the next picture and of the one that is taken next
++	std::atomic<VmaAllocator> allocator {nullptr};
+ };
+ 
+ State& Get() {
+@@ -46,7 +43,7 @@ bool Prepare(State& s, GraphicContext& graphics) {
+ 	image.samples     = vk::SampleCountFlagBits::e1;
+ 	if (!graphics.CreateImage(image, s.image)) return false;
+ 	VkBufferCreateInfo buffer {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+-	buffer.size  = Bytes;
++	buffer.size  = Bytes * Slots;
+ 	buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ 	VmaAllocationCreateInfo create {};
+ 	create.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+@@ -55,8 +52,9 @@ bool Prepare(State& s, GraphicContext& graphics) {
+ 	VmaAllocationInfo info {};
+ 	if (vmaCreateBuffer(graphics.allocator, &buffer, &create, &native, &s.allocation, &info) != VK_SUCCESS || info.pMappedData == nullptr) return false;
+ 	s.buffer = native;
+-	s.mapped = info.pMappedData;
++	s.mapped = static_cast<const uint8_t*>(info.pMappedData);
+ 	s.broken = false;
++	s.allocator.store(graphics.allocator, std::memory_order_release);
+ 	return true;
+ }
+ 
+@@ -205,13 +203,18 @@ private:
+ 
+ }
+ 
+-std::vector<uint8_t> Jpeg(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height) {
+-	return Encoder().Run(rgba.data(), static_cast<int>(width), static_cast<int>(height));
++std::vector<uint8_t> Jpeg(const uint8_t* rgba, uint32_t width, uint32_t height) {
++	return Encoder().Run(rgba, static_cast<int>(width), static_cast<int>(height));
+ }
+ 
+ void Record(GraphicContext& graphics, CommandRecorder& command, vk::Image source, uint32_t width, uint32_t height) {
+ 	auto& s = Get();
+-	if (!Prepare(s, graphics)) return; // stays wanted, so nobody asks again
++	if (!Prepare(s, graphics)) return;
++	auto& slot = g_slots[s.next];
++	if (slot.stage.load(std::memory_order_acquire) != Stage::Idle) {
++		g_missed.fetch_add(1, std::memory_order_relaxed);
++		return;
++	}
+ 	const auto barrier = [&](vk::PipelineStageFlags before, vk::PipelineStageFlags after, vk::AccessFlags from, vk::AccessFlags to, vk::ImageLayout old_layout, vk::ImageLayout new_layout) {
+ 		vk::ImageMemoryBarrier image {};
+ 		image.srcAccessMask       = from;
+@@ -233,6 +236,7 @@ void Record(GraphicContext& graphics, CommandRecorder& command, vk::Image source
+ 	command.blitImage(source, vk::ImageLayout::eTransferSrcOptimal, s.image.image, vk::ImageLayout::eTransferDstOptimal, 1, &blit, vk::Filter::eLinear);
+ 	barrier(transfer, transfer, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eTransferRead, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eTransferSrcOptimal);
+ 	vk::BufferImageCopy copy {};
++	copy.bufferOffset     = Bytes * s.next;
+ 	copy.imageSubresource = layer;
+ 	copy.imageExtent      = vk::Extent3D {Width, Height, 1};
+ 	command.copyImageToBuffer(s.image.image, vk::ImageLayout::eTransferSrcOptimal, s.buffer, 1, &copy);
+@@ -241,42 +245,40 @@ void Record(GraphicContext& graphics, CommandRecorder& command, vk::Image source
+ 	read.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+ 	read.srcQueueFamilyIndex = read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+ 	read.buffer              = s.buffer;
+-	read.size                = VK_WHOLE_SIZE;
++	read.offset              = Bytes * s.next;
++	read.size                = Bytes;
+ 	command.pipelineBarrier(transfer, vk::PipelineStageFlagBits::eHost, vk::DependencyFlags {}, 0, nullptr, 1, &read, 0, nullptr);
+-	s.tick = UINT64_MAX;
+-	g_stage.store(Stage::Recorded, std::memory_order_release);
+-}
+-
+-void Submitted(uint64_t tick) noexcept {
+-	if (auto& s = Get(); s.tick == UINT64_MAX) s.tick = tick;
++	slot.tick = UINT64_MAX;
++	slot.stage.store(Stage::Recorded, std::memory_order_relaxed);
++	s.next = (s.next + 1) % Slots;
+ }
+ 
+-uint64_t WaitsFor() noexcept {
+-	return g_stage.load(std::memory_order_relaxed) == Stage::Recorded ? Get().tick : 0;
++const uint8_t* Oldest() noexcept {
++	auto& s = Get();
++	if (g_slots[s.oldest].stage.load(std::memory_order_acquire) != Stage::Ready) return nullptr;
++	vmaInvalidateAllocation(s.allocator.load(std::memory_order_relaxed), s.allocation, Bytes * s.oldest, Bytes);
++	return s.mapped + Bytes * s.oldest;
+ }
+ 
+-void Fetch(GraphicContext& graphics) {
++void Release() noexcept {
+ 	auto& s = Get();
+-	vmaInvalidateAllocation(graphics.allocator, s.allocation, 0, VK_WHOLE_SIZE);
+-	{
+-		std::lock_guard lock(s.mutex);
+-		s.pixels.resize(Bytes);
+-		std::memcpy(s.pixels.data(), s.mapped, Bytes);
+-	}
+-	s.tick = 0;
+-	g_stage.store(Stage::Ready, std::memory_order_release);
++	g_slots[s.oldest].stage.store(Stage::Idle, std::memory_order_release);
++	s.oldest = (s.oldest + 1) % Slots;
+ }
+ 
+-std::vector<uint8_t> Take() {
+-	if (g_stage.load(std::memory_order_acquire) != Stage::Ready) return {};
+-	auto&                s = Get();
+-	std::vector<uint8_t> pixels;
+-	{
+-		std::lock_guard lock(s.mutex);
+-		pixels.swap(s.pixels);
+-	}
+-	g_stage.store(Stage::Idle, std::memory_order_release);
+-	return pixels;
++bool CardMemory(uint64_t& used, uint64_t& budget) noexcept {
++	const auto allocator = Get().allocator.load(std::memory_order_acquire);
++	if (allocator == nullptr) return false;
++	const VkPhysicalDeviceMemoryProperties* memory = nullptr;
++	vmaGetMemoryProperties(allocator, &memory);
++	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
++	vmaGetHeapBudgets(allocator, budgets);
++	uint32_t largest = VK_MAX_MEMORY_HEAPS;
++	for (uint32_t i = 0; i < memory->memoryHeapCount; ++i)
++		if ((memory->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && (largest == VK_MAX_MEMORY_HEAPS || memory->memoryHeaps[i].size > memory->memoryHeaps[largest].size)) largest = i;
++	if (largest == VK_MAX_MEMORY_HEAPS) return false;
++	used = budgets[largest].usage, budget = budgets[largest].budget;
++	return true;
+ }
+ 
+ }
+diff --git a/core/kyty/graphics/host_gpu/renderer/slowPicture.h b/core/kyty/graphics/host_gpu/renderer/slowPicture.h
+index 051a9c030732949ad27b3e493aac6704e65343fc..b114945f1be635613f895330a68237f69e2bd946 100644
+--- a/core/kyty/graphics/host_gpu/renderer/slowPicture.h
++++ b/core/kyty/graphics/host_gpu/renderer/slowPicture.h
+@@ -1,14 +1,17 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #pragma once
+ 
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <array>
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <string>
+ #include <vector>
+ 
+-// Small pictures for the log of KYTY_SLOW_LOG that show where in a level something happened: 320x180, scaled by the graphics
+-// card from a frame that is shown anyway, fetched when the card is done with it and written by the log's own thread.
++// Small pictures for the log of KYTY_SLOW_LOG: 320x180, scaled by the graphics card from a frame that is shown anyway, and
++// taken by the log's own thread when the card is done with them. The log keeps those of every frame for some seconds.
+ namespace Libs::Graphics {
+ struct GraphicContext;
+ class CommandRecorder;
+@@ -16,23 +19,48 @@ class CommandRecorder;
+ namespace Libs::Graphics::SlowPicture {
+ 
+ constexpr uint32_t Width = 320, Height = 180;
++constexpr size_t   Bytes = size_t {Width} * Height * 4; // RGBA, 8 bits each
++constexpr uint32_t Slots = 16;
+ 
+-enum class Stage : uint32_t { Idle, Wanted, Recorded, Ready };
+-inline std::atomic<Stage> g_stage {Stage::Idle};
++enum class Stage : uint32_t { Idle, Recorded, Ready };
++struct Slot {
++	std::atomic<Stage> stage {Stage::Idle};
++	uint64_t           tick = 0;
++};
++inline std::array<Slot, Slots> g_slots;
++inline std::atomic<bool>       g_wanted {false};
++inline std::atomic<uint32_t>   g_missed {0}; // frames without a picture because all slots were taken
+ 
+-// By the log's thread: asks for a picture of the next frame, says whether it is there, and takes it (RGBA, 8 bits each).
+-inline bool Want() noexcept {
+-	auto idle = Stage::Idle;
+-	return g_stage.compare_exchange_strong(idle, Stage::Wanted, std::memory_order_acq_rel);
+-}
+-[[nodiscard]] std::vector<uint8_t> Take();
+-[[nodiscard]] std::vector<uint8_t> Jpeg(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height);
++// By one thread of the log: asks for the frames' pictures or no longer, gives the oldest one that is there (or nothing) and lets it go.
++inline void                  Want(bool wanted) noexcept { g_wanted.store(wanted, std::memory_order_relaxed); }
++[[nodiscard]] const uint8_t* Oldest() noexcept;
++void                         Release() noexcept;
++[[nodiscard]] std::vector<uint8_t> Jpeg(const uint8_t* rgba, uint32_t width, uint32_t height);
++// The graphics card's memory: what this program uses and may use. False: not known.
++[[nodiscard]] bool CardMemory(uint64_t& used, uint64_t& budget) noexcept;
+ 
+ // By the presenting thread: the frame's image is in the layout for transfer sources.
+-[[nodiscard]] inline bool Wanted() noexcept { return g_stage.load(std::memory_order_relaxed) == Stage::Wanted; }
++// Up to 180 pictures a second: all of them at 60 and 120.
++[[nodiscard]] inline bool Wanted() noexcept {
++	if (!g_wanted.load(std::memory_order_relaxed)) return false;
++	static std::chrono::steady_clock::time_point next {};
++	const auto                                   now = std::chrono::steady_clock::now();
++	if (now < next) return false;
++	next = now + std::chrono::microseconds(5500);
++	return true;
++}
+ void                      Record(GraphicContext& graphics, CommandRecorder& command, vk::Image source, uint32_t width, uint32_t height);
+-void                      Submitted(uint64_t tick) noexcept;
+-[[nodiscard]] uint64_t    WaitsFor() noexcept; // the submission that makes the picture, 0: none
+-void                      Fetch(GraphicContext& graphics);
++// The frame was handed to the card as "tick"; free says of an earlier tick whether the card is done with it.
++template <typename Free>
++void Submitted(uint64_t tick, Free&& free) {
++	for (auto& slot: g_slots) {
++		if (slot.stage.load(std::memory_order_relaxed) != Stage::Recorded) continue;
++		if (slot.tick == UINT64_MAX) {
++			slot.tick = tick;
++		} else if (free(slot.tick)) {
++			slot.stage.store(Stage::Ready, std::memory_order_release);
++		}
++	}
++}
+ 
+ }
+diff --git a/core/kyty/graphics/presentation/window/swapchain.cpp b/core/kyty/graphics/presentation/window/swapchain.cpp
+index bb0899060ecf3b08d0feea1baddd2002f1210f1f..25dbe89206f8ba16f399754ebc8966da899e2631 100644
+--- a/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -1,5 +1,6 @@
+ // Changed on 2026-12-24: Source/anykyty-patches/0022-faster-graphics-core.patch,
+-// 0028-120-fps-extra-pictures.patch (2026-12-25).
++// 0028-120-fps-extra-pictures.patch (2026-12-25),
++// 0029-idle-fix-flicker-log-audio-devices.patch (2026-12-26).
+ #include "common/assert.h"
+ #include "common/common.h"
+ #include "common/debugCounters.h"
+@@ -2088,10 +2089,8 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
+ 		                                draw_system_overlay);
+ 		const auto tick = swapchain.Submit(present_scheduler);
+-		if (const auto picture = SlowPicture::WaitsFor(); picture != 0) [[unlikely]] {
+-			SlowPicture::Submitted(tick);
+-			if (picture != UINT64_MAX && present_scheduler.IsFree(picture)) SlowPicture::Fetch(window.graphic_ctx);
+-		}
++		if (SlowLog::On()) [[unlikely]]
++			SlowPicture::Submitted(tick, [&](uint64_t earlier) { return present_scheduler.IsFree(earlier); });
+ 		for (const auto& layer: layers) {
+ 			if (layer.frame != nullptr) {
+ 				layer.frame->present_tick = tick;
+diff --git a/core/libs/prx/libSceAudioIn/AudioInDeviceSelection.hpp b/core/libs/prx/libSceAudioIn/AudioInDeviceSelection.hpp
+index 3c7adc162d4dc57b2b5e7bbeaf85e72ff47c57f5..26dc642b65330a7774c8046f039940d0a6353ee9 100644
+--- a/core/libs/prx/libSceAudioIn/AudioInDeviceSelection.hpp
++++ b/core/libs/prx/libSceAudioIn/AudioInDeviceSelection.hpp
+@@ -1,5 +1,7 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #pragma once
+ 
++#include <cstddef>
+ #include <string_view>
+ 
+ namespace audioin::detail {
+@@ -16,9 +18,28 @@ struct CaptureDeviceMatch {
+     int index;
+ };
+ 
++// "dualsense": the controller's own microphone, whatever Windows calls it, and the Windows default while it is not there.
++inline constexpr std::string_view PadMicrophone = "dualsense";
++
++inline bool isPadMicrophone(const char* name) {
++    if (name == nullptr) return false;
++    for (; *name != '\0'; ++name) {
++        std::size_t matched = 0;
++        while (matched < PadMicrophone.size() && name[matched] != '\0' && (name[matched] | 0x20) == PadMicrophone[matched]) ++matched;
++        if (matched == PadMicrophone.size()) return true;
++    }
++    return false;
++}
++
+ template <typename TGetName>
+ CaptureDeviceMatch selectCaptureDevice(std::string_view requestedName, int deviceCount, TGetName&& getName) {
+     if (requestedName.empty() || requestedName == "default") return {CaptureDeviceMatchKind::Default, -1};
++    if (requestedName == PadMicrophone) {
++        for (int index = 0; index < deviceCount; ++index) {
++            if (isPadMicrophone(getName(index))) return {CaptureDeviceMatchKind::Found, index};
++        }
++        return {CaptureDeviceMatchKind::Default, -1};
++    }
+     if (deviceCount < 0) return {CaptureDeviceMatchKind::Missing, -1};
+     int match = -1;
+     for (int index = 0; index < deviceCount; ++index) {
+diff --git a/core/libs/prx/libSceAudioIn/Export.cpp b/core/libs/prx/libSceAudioIn/Export.cpp
+index 049ed614414e8f26a7f3f38a6e89171b9e7d89c4..3152d824573c952b24a419fc9612da287d5243c5 100644
+--- a/core/libs/prx/libSceAudioIn/Export.cpp
++++ b/core/libs/prx/libSceAudioIn/Export.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include "prx/libSceAudioIn/include/AudioIn.hpp"
+ #include "prx/libkernel_sys/include/Api.hpp"
+ #include "prx/libSceAudioIn/AudioInCapture.hpp"
+@@ -26,7 +27,6 @@
+ #include <windows.h>
+ #endif
+ 
+-
+ namespace {
+ 
+ constexpr int AUDIO_IN_ERROR_INVALID_HANDLE = static_cast<int>(0x80260101);
+@@ -60,6 +60,12 @@ struct Port {
+     Clock::duration grain{};
+     Clock::time_point next{};
+     std::int32_t mode = 0;
++    std::uint32_t freq = 0;
++    Format format{};
++    std::string requested;
++    bool onPad = false;
++    Clock::time_point nextProbe{};
++    std::uint32_t checked = 0;   // samples looked at for the log line about the signal
+ };
+ 
+ std::mutex g_mutex;
+@@ -78,7 +84,8 @@ bool formatOf(std::uint32_t param, Format& format) {
+     return true;
+ }
+ 
+-SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName) {
++SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName, bool& onPad) {
++    onPad = false;
+     if (!g_sdlAudio) {
+         if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return 0;
+         g_sdlAudio = true;
+@@ -91,7 +98,7 @@ SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Fo
+     SDL_AudioSpec obtained{};
+     auto selection = audioin::detail::selectCaptureDevice(requestedName, 0,
+         [](int index) { return SDL_GetAudioDeviceName(index, 1); });
+-    if (selection.kind != audioin::detail::CaptureDeviceMatchKind::Default) {
++    if (selection.kind != audioin::detail::CaptureDeviceMatchKind::Default || requestedName == audioin::detail::PadMicrophone) {
+         selection = audioin::detail::selectCaptureDevice(requestedName, SDL_GetNumAudioDevices(1),
+             [](int index) { return SDL_GetAudioDeviceName(index, 1); });
+     }
+@@ -106,10 +113,52 @@ SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Fo
+         deviceName = selectedName.c_str();
+     }
+     const SDL_AudioDeviceID device = SDL_OpenAudioDevice(deviceName, 1, &desired, &obtained, 0);
+-    if (device != 0) SDL_PauseAudioDevice(device, 0);
++    if (device == 0) return 0;
++    onPad = audioin::detail::isPadMicrophone(deviceName);
++    APS5_LOG_OUT("AudioIn: microphone '%s', %u Hz", deviceName != nullptr ? deviceName : "Windows default", freq);
++    SDL_PauseAudioDevice(device, 0);
+     return device;
+ }
+ 
++// Every two seconds: the microphone was unplugged, or the wanted controller is there now. The caller holds the lock.
++void updateDevice(Port& port, Clock::time_point now) {
++    if (now < port.nextProbe) return;
++    port.nextProbe = now + std::chrono::seconds(2);
++    const bool gone = port.device != 0 && SDL_GetAudioDeviceStatus(port.device) == SDL_AUDIO_STOPPED;
++    bool returned = false;
++    if (!port.onPad && port.requested == audioin::detail::PadMicrophone && g_sdlAudio) {
++        const int count = SDL_GetNumAudioDevices(1);
++        for (int index = 0; index < count && !returned; ++index) returned = audioin::detail::isPadMicrophone(SDL_GetAudioDeviceName(index, 1));
++    }
++    if (!gone && !returned) return;
++    bool onPad = false;
++    auto device = openDevice(port.freq, port.samples, port.format, port.requested, onPad);
++    if (device == 0) device = openDevice(port.freq, port.samples, port.format, {}, onPad);
++    if (device == 0) return;
++    if (port.device != 0) {
++        g_captureMuteGenerations.Forget(port.device);
++        SDL_CloseAudioDevice(port.device);
++    }
++    port.device = device;
++    port.onPad = onPad;
++    port.checked = 0;
++}
++
++// One line in the log per microphone: whether it gives a signal at all. A muted one gives exact zeros.
++void noteSignal(Port& port, const std::uint8_t* block, std::size_t bytes) {
++    constexpr std::uint32_t Done = ~0u;
++    if (port.checked == Done || bytes == 0) return;
++    if (std::any_of(block, block + bytes, [](std::uint8_t value) { return value != 0; })) {
++        APS5_LOG_CHARS_OUT("AudioIn: the microphone gives a signal");
++        port.checked = Done;
++        return;
++    }
++    port.checked += static_cast<std::uint32_t>(bytes / port.frameBytes);
++    if (port.checked < port.freq * 10) return;
++    APS5_LOG_CHARS_OUT("AudioIn: the microphone gave only silence for 10 s: it is muted");
++    port.checked = Done;
++}
++
+ int findPort(int handle, Port** port) {
+     const std::uint32_t raw = static_cast<std::uint32_t>(handle);
+     if ((raw & 0x7f000000u) != HANDLE_BASE || (raw & 0xffu) >= g_ports.size()) return AUDIO_IN_ERROR_INVALID_HANDLE;
+@@ -178,9 +227,10 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
+         if (g_ports[i].used) continue;
+         const auto frameBytes = static_cast<std::uint32_t>(SDL_AUDIO_BITSIZE(format.format) / 8 * format.channels);
+         const auto grain = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(1000000ull * len / freq));
+-        const SDL_AudioDeviceID device = openDevice(freq, len, format, requestedName);
++        bool onPad = false;
++        const SDL_AudioDeviceID device = openDevice(freq, len, format, requestedName, onPad);
+         if (explicitDevice && device == 0) return AUDIO_IN_ERROR_INVALID_DEVICE;
+-        g_ports[i] = {true, false, len, frameBytes, device, grain, {}, g_mode};
++        g_ports[i] = {true, false, len, frameBytes, device, grain, {}, g_mode, freq, format, std::string(requestedName), onPad};
+         return static_cast<int>(HANDLE_BASE + i);
+     }
+     return AUDIO_IN_ERROR_PORT_FULL;
+@@ -240,8 +290,9 @@ int APS5_VABI sceAudioInInput(int handle, void* dest) {
+     }
+     const std::size_t bytes = static_cast<std::size_t>(port->samples) * port->frameBytes;
+     if (bytes > MAX_CAPTURE_BYTES) throw std::logic_error("AudioIn capture block exceeds supported format");
+-    const SDL_AudioDeviceID device = port->device;
+     const auto now = Clock::now();
++    updateDevice(*port, now);
++    const SDL_AudioDeviceID device = port->device;
+     const auto wake = port->next > now ? port->next : now;
+     port->next = wake + port->grain;
+     const auto deadline = now + port->grain * MAX_QUEUED_BLOCKS;
+@@ -260,6 +311,7 @@ int APS5_VABI sceAudioInInput(int handle, void* dest) {
+     const bool copied = GuestCopyOut_nid_no_patch(dest, block.data(), bytes);
+     lock.lock();
+     port->busy = false;
++    noteSignal(*port, block.data(), captured);
+     if (!copied) return AUDIO_IN_ERROR_INVALID_POINTER;
+     return samples;
+ }
+diff --git a/core/libs/prx/libSceAudioOut/include/OutputDevice.hpp b/core/libs/prx/libSceAudioOut/include/OutputDevice.hpp
+index bfa90ef8bab1e7e1d3938192b9fbad9ca6d9d348..3edffbfedeef56894a552992fb7c8fbb421ce38f 100644
+--- a/core/libs/prx/libSceAudioOut/include/OutputDevice.hpp
++++ b/core/libs/prx/libSceAudioOut/include/OutputDevice.hpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEAUDIOOUT_INCLUDE_OUTPUTDEVICE_HPP
+ #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_INCLUDE_OUTPUTDEVICE_HPP
+ 
+@@ -14,4 +15,8 @@ inline std::optional<std::size_t> FindOutputDevice(const std::vector<std::string
+     return std::nullopt;
+ }
+ 
++// ANYPS5_AUDIO_DEVICE in UTF-8, as SDL names the devices; empty: the Windows default.
++const std::string& RequestedOutputDevice();
++bool OutputDeviceListed(const std::string& name);
++
+ #endif
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
+index c6e883b652901a9026f2cec815be3be24174e8ad..2367869af3354eb9a098e8edc1a4484b71b02131 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch,
++// 0029-idle-fix-flicker-log-audio-devices.patch (2026-12-26).
+ #include "prx/libSceAudioOut/include/AudioOut.hpp"
+ #include "prx/libSceAudioOut/include/OutputDevice.hpp"
+ #include <algorithm>
+@@ -154,6 +155,35 @@ static bool ensureSdlAudio() {
+     return true;
+ }
+ 
++const std::string& RequestedOutputDevice() {
++    static const std::string requested = [] {
++        std::string name;
++#ifdef _WIN32
++        if (const wchar_t* text = _wgetenv(L"ANYPS5_AUDIO_DEVICE")) {
++            const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
++            if (bytes > 1) {
++                name.resize(static_cast<std::size_t>(bytes));
++                WideCharToMultiByte(CP_UTF8, 0, text, -1, name.data(), bytes, nullptr, nullptr);
++                name.pop_back();
++            }
++        }
++#else
++        if (const char* text = std::getenv("ANYPS5_AUDIO_DEVICE")) name = text;
++#endif
++        return name;
++    }();
++    return requested;
++}
++
++bool OutputDeviceListed(const std::string& name) {
++    const int count = SDL_GetNumAudioDevices(0);
++    for (int index = 0; index < count; ++index) {
++        const char* listed = SDL_GetAudioDeviceName(index, 0);
++        if (listed != nullptr && name == listed) return true;
++    }
++    return false;
++}
++
+ static const char* selectedOutputDevice(const char* requested) {
+     if (requested == nullptr || *requested == '\0') return nullptr;
+     const int count = SDL_GetNumAudioDevices(0);
+@@ -180,7 +210,7 @@ static bool openDevice(Port& port) {
+     desired.samples = static_cast<Uint16>(port.samplesNum);
+     desired.callback = nullptr;
+     SDL_AudioSpec obtained{};
+-    port.device = SDL_OpenAudioDevice(selectedOutputDevice(std::getenv("ANYPS5_AUDIO_DEVICE")), 0, &desired, &obtained, 0);
++    port.device = SDL_OpenAudioDevice(selectedOutputDevice(RequestedOutputDevice().c_str()), 0, &desired, &obtained, 0);
+     if (port.device == 0) {
+         return false;
+     }
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index bfdd4d2145ebc7ffbcfbd2375d23f229f8618a9e..37ca4facf2e96a97d66e408d273297296113e4bd 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+ #include <algorithm>
+ #include <cerrno>
+@@ -5,6 +6,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
+@@ -21,7 +23,11 @@
+ #include "AudioOut2Internal.hpp"
+ #include "prx/libScePad/include/HostVolumeControl.hpp"
+ #include "AudioOutShutdown.hpp"
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
++#include "prx/libSceAudioOut/include/OutputDevice.hpp"
+ #include "prx/libScePad/include/PadState.hpp"
+ #include "prx/libScePad/include/PadRumbleIntensity.hpp"
+ 
+@@ -167,19 +173,40 @@ static void OpenDevice(AudioOut2Context& context) {
+     SDL_AudioSpec obtained{};
+     // No format change is allowed: SDL converts to the device's native format itself, so the callback
+     // always writes stereo float at 48 kHz.
+-    context.device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
+-    if (context.device == 0) {
++    const auto& requested = RequestedOutputDevice();
++    SDL_AudioDeviceID device = 0;
++    if (!requested.empty() && OutputDeviceListed(requested)) device = SDL_OpenAudioDevice(requested.c_str(), 0, &desired, &obtained, 0);
++    const bool onRequested = device != 0;
++    if (device == 0) device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
++    if (device == 0) {
+         AUDIOOUT2_TRACE("SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+         return;
+     }
+-    SDL_PauseAudioDevice(context.device, 0);
+-    AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", context.device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
++    if (!requested.empty()) APS5_LOG_OUT("AudioOut2: the sound plays on %s '%s'", onRequested ? "the chosen device" : "the Windows default, without the chosen device", requested.c_str());
++    context.device = device;
++    context.onRequestedDevice = onRequested;
++    SDL_PauseAudioDevice(device, 0);
++    AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
+ }
+ 
+ static void CloseDevice(SDL_AudioDeviceID device) {
+     if (device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) SDL_CloseAudioDevice(device);
+ }
+ 
++// ANYPS5_AUDIO_DEVICE: the sound goes to the Windows default when the chosen device is unplugged, and back when it returns.
++// (The Windows default itself is followed by SDL.) The lock is released: closing waits for the device's thread, which takes it.
++static void UpdateMainDevice(AudioOut2Context& context, std::unique_lock<std::mutex>& lock, Clock::time_point now) {
++    const auto& requested = RequestedOutputDevice();
++    if (requested.empty() || context.device == 0 || now < context.nextDeviceProbe) return;
++    context.nextDeviceProbe = now + PAD_PROBE_INTERVAL;
++    if (context.onRequestedDevice ? SDL_GetAudioDeviceStatus(context.device) != SDL_AUDIO_STOPPED : !OutputDeviceListed(requested)) return;
++    const auto before = context.device;
++    lock.unlock();
++    OpenDevice(context);
++    if (context.device != before) CloseDevice(before);
++    lock.lock();
++}
++
+ static void OpenPadDevice(AudioOut2Context& context) {
+     if (SDL_WasInit(SDL_INIT_AUDIO) == 0 && InitializeSdlAudio_nid_no_patch() < 0) return;
+     const int count = SDL_GetNumAudioDevices(0);
+@@ -275,6 +302,17 @@ static void Render(AudioOut2Context& context, const AudioOut2Grain& grain) {
+     }
+ }
+ 
++// For the log of KYTY_SLOW_LOG: the sound has a gap because the game was late with it. The graphics core writes the text as a line.
++static void NoteGap(const AudioOut2Context& context) {
++#ifdef _WIN32
++    static const bool wanted = GetEnvironmentVariableA("KYTY_SLOW_LOG", nullptr, 0) != 0;
++    if (!wanted) return;
++    char text[120];
++    std::snprintf(text, sizeof(text), "SOUND: a gap, %llu in all, %llu blocks left out", static_cast<unsigned long long>(context.primes), static_cast<unsigned long long>(context.dropped));
++    SetEnvironmentVariableA("ANYPS5_LOG_SOUND", text);
++#endif
++}
++
+ static void DeviceCallback(void* userdata, Uint8* stream, int length) {
+     auto& context = *static_cast<AudioOut2Context*>(userdata);
+     std::unique_lock lock(context.lock);
+@@ -291,6 +329,7 @@ static void DeviceCallback(void* userdata, Uint8* stream, int length) {
+     if (count < samples && !context.priming) {
+         context.priming = true;
+         context.primes++;
++        NoteGap(context);
+     }
+ }
+ 
+@@ -471,6 +510,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+     context->queued++;
+     context->playHead += GrainDuration(*context);
+     UpdatePadDevice(*context, now);
++    UpdateMainDevice(*context, lock, now);
+     auto grain = context->advancedMode ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
+     if (context->advancedMode) context->advancedGrains.pop_front();
+     const auto mixed = static_cast<std::uint32_t>(grain.size());
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+index 75725927108316386d0c2868f17668b6cc08e2af..6464a9d32b004bda54b4c5b8dfb3276fb2e7e8b1 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUT2INTERNAL_HPP
+ #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUT2INTERNAL_HPP
+ 
+@@ -111,6 +112,9 @@ struct AudioOut2Context {
+     std::deque<AudioOut2Grain> advancedGrains;
+     std::deque<AudioOut2Grain> pendingGrains;
+     std::deque<std::chrono::steady_clock::time_point> pendingSince;
++    // ANYPS5_AUDIO_DEVICE: the sound plays on the chosen device, not on the Windows default
++    bool onRequestedDevice = false;
++    std::chrono::steady_clock::time_point nextDeviceProbe;
+     SDL_AudioDeviceID padDevice = 0;
+     float padSpeakerFallbackGain = 1.0f;
+     std::chrono::steady_clock::time_point nextPadProbe;
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp
+index bf671cba200fcedd8e6b5167dad4841f4c2d25d9..c8709b17212f9e16c836b37cd64090ca3a619cbd 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include "AudioOut2PadMix.hpp"
+ 
+ #include <algorithm>
+@@ -48,6 +49,19 @@ float AudioPadSpeakerFallbackGain() {
+     return AudioPadSpeakerFallbackGainFrom(std::getenv(AUDIO_PAD_SPEAKER_FALLBACK_ENV));
+ }
+ 
++float AudioPadSpeakerVolumeFrom(const char* percentText) {
++    if (percentText == nullptr || *percentText == '\0') return 1.0f;
++    char* end = nullptr;
++    const float percent = std::strtof(percentText, &end);
++    if (end == percentText || *end != '\0' || !std::isfinite(percent)) return 1.0f;
++    return std::clamp(percent, 0.0f, 200.0f) / 100.0f;
++}
++
++float AudioPadSpeakerVolume() {
++    static const float volume = AudioPadSpeakerVolumeFrom(std::getenv("ANYPS5_PAD_SPEAKER_VOLUME"));
++    return volume;
++}
++
+ AudioOut2Route AudioOut2RouteForPort(std::uint16_t type, std::uint32_t channels) {
+     if (type == AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER && (channels == 1 || channels == 2)) return AudioOut2Route::PadSpeaker;
+     if (type == AUDIO_OUT2_PORT_TYPE_PAD_VIBRATION && (channels == 1 || channels == 2)) return AudioOut2Route::PadVibration;
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.hpp b/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.hpp
+index b055658f84d5cb3ea688204bdd60d771a29fafe6..85f0110c77e055e9d029b65ee4d3f765fff2091e 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.hpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #ifndef CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUT2PADMIX_HPP
+ #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUT2PADMIX_HPP
+ 
+@@ -28,6 +29,9 @@ struct AudioOut2PadLayout {
+ 
+ float AudioPadSpeakerFallbackGainFrom(const char* dbText);
+ float AudioPadSpeakerFallbackGain();
++// ANYPS5_PAD_SPEAKER_VOLUME: what the game plays on the controller's speaker, 0 to 200 percent; its haptics are not touched.
++float AudioPadSpeakerVolumeFrom(const char* percentText);
++float AudioPadSpeakerVolume();
+ AudioOut2Route AudioOut2RouteForPort(std::uint16_t type, std::uint32_t channels);
+ bool AudioOut2IsPadAudioDevice(const char* name);
+ void AudioOut2AccumulatePadFrame(AudioOut2Route route, const float* in, std::uint32_t channels, const float* volume, float* pad);
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
+index b3602643ec9f296cdceac26bcfbdecea6ccfb7b1..89a8b3f96cc406c04e4af1cb2b54caf069879a40 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
+@@ -1,4 +1,5 @@
+-// Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch.
++// Changed on 2026-12-24: Source/anykyty-patches/0023-faster-system-libraries.patch,
++// 0029-idle-fix-flicker-log-audio-devices.patch (2026-12-26).
+ #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+ #include "prx/libSceAudioOut/include/InventoryExports.hpp"
+ #include <algorithm>
+@@ -206,6 +207,7 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
+ 
+ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2Grain& grain, float* out, float* padOut, std::uint32_t frames) {
+     const bool bluetoothSpeaker = padOut != nullptr && context.padDevice == 0 && PadSpeakerStreamOpen_nid_postfix();
++    const float speakerVolume = AudioPadSpeakerVolume();
+     bool hasBluetoothSpeakerFrames = false;
+     std::uint32_t mixed = 0;
+     {
+@@ -224,6 +226,11 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
+             }
+             const auto route = AudioOut2RouteForPort(port.type, port.channels);
+             const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
++            std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> scaled;
++            if (route == AudioOut2Route::PadSpeaker && speakerVolume != 1.0f) {
++                for (std::size_t c = 0; c < scaled.size(); ++c) scaled[c] = volume[c] * speakerVolume;
++                volume = scaled.data();
++            }
+             if (route == AudioOut2Route::Main) {
+                 AccumulatePort(port, data, out, frames, volume, 1.0f);
+             } else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker && !bluetoothSpeaker) {
+diff --git a/core/libs/prx/libScePad/Export.cpp b/core/libs/prx/libScePad/Export.cpp
+index 6acc4c924eb10d3fbb61768742cdb4ca9006edf9..1c618eeb0f33f8947214b9e759f783632952e327 100644
+--- a/core/libs/prx/libScePad/Export.cpp
++++ b/core/libs/prx/libScePad/Export.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include <cerrno>
+ #include <cstddef>
+ #include "prx/libc/include/General.hpp"
+@@ -5,6 +6,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstring>
++#include <string>
+ #include <stdexcept>
+ #include <chrono>
+ #include <thread>
+@@ -14,6 +16,9 @@
+ #include "prx/libc/include/GuestArena.hpp"
+ #include "prx/libScePad/include/Pad.hpp"
+ #include "prx/libScePad/include/PadState.hpp"
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ static_assert(sizeof(PadVrControllerData) == 104);
+ static_assert(offsetof(PadVrControllerData, triggers) == 8);
+@@ -408,6 +413,20 @@ int APS5_VABI scePadSetFeatureReport(std::int32_t handle, std::uint8_t reportId,
+ 
+ int APS5_VABI scePadOutputReport(std::int32_t handle, std::uint8_t reportId, const void* data, std::uint64_t size) { NotImplemented_nid_no_patch(__func__); return 0; }
+ 
++// For the log of KYTY_SLOW_LOG: both sticks pressed in at once mean "look at this moment". The game gets the buttons as always.
++static void NoteMark(const PadData& data) {
++#ifdef _WIN32
++ static const bool wanted = GetEnvironmentVariableA("KYTY_SLOW_LOG", nullptr, 0) != 0;
++ if (!wanted) return;
++ constexpr std::uint32_t BOTH = 0x0002 | 0x0004; // L3 and R3
++ static std::atomic<bool> held{false};
++ static std::atomic<int> marks{0};
++ const bool now = (data.buttons & BOTH) == BOTH;
++ if (held.exchange(now) || !now) return;
++ SetEnvironmentVariableA("ANYPS5_LOG_MARK", std::to_string(++marks).c_str());
++#endif
++}
++
+ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
+  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+  if (data == nullptr || num < 1 || num > 64) return PAD_ERROR_INVALID_ARG;
+@@ -418,6 +437,7 @@ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
+  else if (SpecialHandle(handle)) localData[0] = SpecialData();
+  else count = Pad::Read(localData.data(), num, PortOf(handle));
+  if (count <= 0) return count;
++ NoteMark(localData[0]);
+  const int savedErrno = errno;
+  const bool copied = GuestCopyOut_nid_no_patch(data, localData.data(), static_cast<std::size_t>(count) * sizeof(PadData));
+  errno = savedErrno;
+@@ -439,6 +459,7 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
+  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ 
+  localData = RemoteHandle(handle) ? PadData{} : SpecialHandle(handle) ? SpecialData() : Pad::ReadState(PortOf(handle));
++ NoteMark(localData);
+  const int savedErrno2 = errno;
+  if (!GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData))) {
+   errno = savedErrno2;
+diff --git a/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index bf5d32e2e857d262f0eaac0d0350ca6b6b37c793..41497e589c0b16d9dd65b7fc1ef6055086b2599c 100644
+--- a/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -72,7 +73,9 @@ bool sendUsbSpeakerRoute(SDL_GameController* controller, bool speaker) {
+     if (speaker) {
+         effect[5] = 0x64;
+         effect[7] = 0x30;
+-        effect[9] = 0x10;
++        // Bit 4 mutes the controller's own microphone, which the game asks the player to blow into. ANYPS5_PAD_MIC=0 mutes it.
++        const char* microphone = std::getenv("ANYPS5_PAD_MIC");
++        effect[9] = microphone != nullptr && std::strcmp(microphone, "0") == 0 ? 0x10 : 0x00;
+         effect[37] = 0x02;
+     }
+     return SDL_GameControllerSendEffect(controller, effect.data(), static_cast<int>(effect.size())) == 0;
+diff --git a/core/libs/prx/libc/include/ExtraPicture.hpp b/core/libs/prx/libc/include/ExtraPicture.hpp
+index 86d4bad3c88fbce91ac3269bb689af72e9336d13..0987c281a50448210b649ef5a536b9359d636ff5 100644
+--- a/core/libs/prx/libc/include/ExtraPicture.hpp
++++ b/core/libs/prx/libc/include/ExtraPicture.hpp
+@@ -1,9 +1,14 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #pragma once
+ #include <cstdint>
+ 
+ // Pictures between two steps of the game: the state of the last step is drawn a second time with the camera, Astro and everything else moved
+ // ahead to the moment the picture is shown. The game's own state is put back before its next step.
+ namespace ExtraPicture {
++
++// For the log of KYTY_SLOW_LOG: the graphics core writes the text as a line of its own when it changes
++void Note(const char* variable, const char* text);
++
+     bool Install(std::uint8_t* image);
+     // On the game's main thread after its frame: waits for the drawing, draws the extra picture and puts everything back.
+     // ahead: how much of a step the picture is after the last one (below 0: as set), seconds: how much time the renderer lets pass in it
+@@ -16,6 +21,6 @@ namespace ExtraPicture {
+     int World();     // steps since the world has its camera; below 0: there cannot be any extra pictures
+     // What the extra pictures since the last call were like: compared with the game's state before, and with where the next step brought Astro and
+     // the camera, in metres
+-    struct Report { int compared, changed, astros, cameras, astroFar, cuts; float astroMost, cameraMost; double astroOff, cameraOff; float place[3]; };
++    struct Report { int compared, changed, astros, cameras, astroFar, cuts, flickers; float astroMost, cameraMost; double astroOff, cameraOff; float place[3]; };
+     Report Take();
+ }
+diff --git a/core/libs/prx/libc/src/ExtraPicture.cpp b/core/libs/prx/libc/src/ExtraPicture.cpp
+index 919822a7fc5ed0c55b4420febe3ce97f12645f11..478b9f16161a4993bea31a6c2e325b44ac5590d0 100644
+--- a/core/libs/prx/libc/src/ExtraPicture.cpp
++++ b/core/libs/prx/libc/src/ExtraPicture.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #if defined(_WIN32)
+ #include "prx/libc/include/ExtraPicture.hpp"
+ #include "prx/libc/include/GameProgram.hpp"
+@@ -248,7 +249,6 @@ struct Obstacles {
+         if (!On() || hero == nullptr) return;
+         const float radius = Size(0x42c8730, 0x1d0, 0.1f), back = Size(0x42c8730, 0x1e0, 0.02f);
+         const auto* place = &At<float>(hero, 0x1030);
+-        const float first[3] = {way[0], way[1], way[2]};
+         Hit hit;
+         if (const float up = !stands && way[1] > 0 ? way[1] : 0, length = std::sqrt(way[0] * way[0] + up * up + way[2] * way[2]); length > 1e-4f) {
+             const float d[3] = {way[0] / length, up / length, way[2] / length}, high = place[1] + radius + 0.03f;
+@@ -500,6 +500,13 @@ struct Track {
+     std::uint32_t limbs;           // Astro only: the step for which his animation is ahead
+     void* card;                    // the skin in the extra picture
+     std::uint8_t *now, *before;    // the game's pointers while the extra picture has its own
++    Matrix placeBefore;            // of the last step
++    const std::uint8_t* holder;    // the pose it hangs on, and the bones that it has followed so far; how often, or how often nothing was found
++    std::uint64_t may[4];
++    std::uint32_t held, sought, since; // since: the step in which it was found
++    float went[3];                 // its way in the step "wentIn"
++    std::uint32_t wentIn;
++    bool ownCard;                  // the last extra picture had a surface of its own
+ };
+ constexpr std::size_t TRACKS = 1 << 16;
+ std::array<std::atomic<std::uint64_t>, TRACKS> trackOf{};
+@@ -511,6 +518,8 @@ std::atomic<std::uint32_t> trackCount{0}, touchedCount{0};
+ std::array<std::uint8_t*, 1 << 14> touched{};
+ std::array<Track*, 1 << 14> touchedTrack{};
+ std::uint32_t stepNumber = 1; // of the steps that the renderer has copied
++std::array<std::uint8_t*, 128> closeBy{}; // what this step has moved close to Astro
++std::atomic<std::uint32_t> closeCount{0};
+ Track* TrackOf(const std::uint8_t* pose, bool make) {
+     const auto key = reinterpret_cast<std::uint64_t>(pose);
+     for (std::size_t i = SlotOf(key), n = 0; n < 64; i = (i + 1) % TRACKS, ++n) {
+@@ -530,12 +539,62 @@ void PrepareTracks() { // before each step's copy
+         trackRoom = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, TRACK_ROOM, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+     }
+     ++stepNumber;
++    closeCount = 0;
+     if (trackCount.load() > TRACKS / 2 || trackUsed.load() > TRACK_ROOM - (16u << 20)) { // what is gone is never taken out: from the start again
+         for (auto& t : trackOf) t.store(0, std::memory_order_relaxed);
+         trackCount = 0;
+         trackUsed = 0;
+     }
+ }
++// For the log: what flickers. An extra picture that shows something clearly beside where both steps around it have it (by more than 2% of its
++// distance from the camera) jumps away and back. Looked at are the bones of all that moves and the surface as the card has got it: of Astro and
++// what is close to him in every picture, of the others in every eighth. ANYPS5_FLICKER_LOG=0: not looked at
++void LookAtSurface(std::uint8_t* pose, const Track& t, bool still);
++struct Flicker {
++    static constexpr float MORE = 1.5f, SEEN = 0.02f;
++    struct One { std::uint8_t* model; const char* what; std::uint32_t times; float off, moved, place[3]; };
++    std::array<One, 24> found{};
++    std::atomic<std::uint32_t> count{0};
++    SRWLOCK lock = SRWLOCK_INIT;
++    std::uint32_t all = 0;
++    double lists[2]{};              // what the last normal and the extra picture after it have to draw
++    static bool On() { static const bool on = Setting("ANYPS5_FLICKER_LOG"); return on; }
++    static float Least(const Matrix& place) { // beside by less is not seen
++        float d = 0;
++        for (int i = 0; i < 3; ++i) d += (place.m[3][i] - cameraNow.p[i]) * (place.m[3][i] - cameraNow.p[i]);
++        return std::max(SEEN * std::sqrt(d), 0.01f);
++    }
++    void Note(std::uint8_t* model, const char* what, float off, float moved, const float* place) {
++        if (cameraSteps < 2) return; // a cut
++        count.fetch_add(1, std::memory_order_relaxed);
++        AcquireSRWLockExclusive(&lock);
++        for (auto& o : found) if (o.what == nullptr || (o.model == model && o.what == what)) {
++            o.model = model; o.what = what; ++o.times;
++            if (off > o.off) { o.off = off; o.moved = moved; if (place != nullptr) std::memcpy(o.place, place, sizeof(o.place)); }
++            break;
++        }
++        ReleaseSRWLockExclusive(&lock);
++    }
++    void Lists(std::uint8_t* engine, bool extra); // after each copy
++    void Say() { // every five seconds
++        if (static std::uint32_t steps = 0; ++steps % 300 != 0 || count.load(std::memory_order_relaxed) == 0) return;
++        const auto now = count.exchange(0);
++        all += now;
++        static std::uint32_t whole = 0;
++        std::string text = "flicker in extra pictures, " + std::to_string(now) + " now, " + std::to_string(whole += now) + " in all:";
++        AcquireSRWLockExclusive(&lock);
++        for (const auto& o : found) if (o.what != nullptr) {
++            const char* name = o.model != nullptr ? At<const char*>(o.model, 0x10) : nullptr;
++            APS5_LOG_OUT("flicker: %s %s in %u extra pictures, at most %.3f beside, moved %.3f, at %.2f %.2f %.2f", name != nullptr ? name : "the picture", o.what, o.times, o.off, o.moved, o.place[0], o.place[1], o.place[2]);
++            char line[200];
++            std::snprintf(line, sizeof(line), " %s %s %ux by %.3f (moved %.3f) at %.1f %.1f %.1f;", name != nullptr ? name : "the picture", o.what, o.times, o.off, o.moved, o.place[0], o.place[1], o.place[2]);
++            text += line;
++        }
++        found = {};
++        ReleaseSRWLockExclusive(&lock);
++        ExtraPicture::Note("ANYPS5_LOG_FLICKER", text.c_str());
++    }
++} flicker;
+ // A step has changed the pose and the renderer has just taken it: "now" and "before" are the step's and the last one's.
+ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     auto* t = TrackOf(pose, true);
+@@ -558,9 +617,13 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     t->model = model; t->bones = n; t->step = stepNumber; t->what = static_cast<std::uint8_t>(what);
+     t->use = 0;
+     const auto part = lastPart;
+-    const auto placeBefore = t->place;
++    const auto placeBefore = t->place, placeShown = t->placeNext;
+     t->place = At<Matrix>(pose, 0x110);
+     t->placeNext = t->place;
++    t->placeBefore = placeBefore;
++    if (!known) { t->holder = nullptr; t->held = t->sought = 0; }
++    else if ((what & 1) != 0 && std::abs(t->place.m[3][0] - astroNow[0]) < 1 && std::abs(t->place.m[3][1] - astroNow[1]) < 1 && std::abs(t->place.m[3][2] - astroNow[2]) < 1)
++        if (const auto at = closeCount.fetch_add(1, std::memory_order_relaxed); at < closeBy.size()) closeBy[at] = pose;
+     if (!astro.empty() && std::any_of(astro.begin(), astro.end(), [&](const Object& o) { return o.pose == pose; })) {
+         std::memcpy(t->turn[1], t->turn[0], sizeof(t->turn[0]));
+         for (int r = 0; r < 3; ++r) for (int i = 0; i < 3; ++i) t->turn[0][r][i] = t->step == last + 1 ? t->place.m[r][i] - placeBefore.m[r][i] : 0;
+@@ -569,6 +632,7 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     // The next extra picture's bones as if the speed stayed; the last one's become the start of this picture's motion data.
+     const auto ahead4 = _mm_set1_ps(part), half = _mm_set1_ps(0.5f);
+     auto speed = _mm_setzero_ps(), change = _mm_setzero_ps(), turnMost = _mm_setzero_ps();
++    auto besideMost = _mm_setzero_ps(), movedMost = _mm_setzero_ps();
+     const auto positive = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+     const bool wasPlace = known && (lastWhat & 1) != 0;
+     const auto back = _mm_set1_ps(part > 0 ? 1 / part : 0);
+@@ -580,6 +644,8 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+             speed = _mm_add_ps(speed, _mm_mul_ps(d, d));
+             change = _mm_add_ps(change, _mm_mul_ps(e, e));
+             if (r < 3) turnMost = _mm_max_ps(turnMost, _mm_and_ps(d, positive));
++            else {
++                besideMost = _mm_max_ps(besideMost, _mm_and_ps(_mm_sub_ps(c, _mm_mul_ps(_mm_add_ps(a, b), half)), positive)); movedMost = _mm_max_ps(movedMost, _mm_and_ps(d, positive)); }
+             if (shown) _mm_storeu_ps(before[i].m[r], c);
+             _mm_storeu_ps(t->next[i].m[r], _mm_add_ps(a, _mm_mul_ps(d, ahead4)));
+         }
+@@ -587,6 +653,17 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     alignas(16) float s[4], c[4], w[4];
+     _mm_store_ps(s, speed); _mm_store_ps(c, change); _mm_store_ps(w, turnMost);
+     const auto moved2 = s[0] + s[1] + s[2] + s[3], changed2 = c[0] + c[1] + c[2] + c[3];
++    if (shown && Flicker::On()) {
++        alignas(16) float b[4], m[4];
++        _mm_store_ps(b, besideMost); _mm_store_ps(m, movedMost);
++        auto off = std::max({b[0], b[1], b[2]}), held = 0.5f * std::max({m[0], m[1], m[2]});
++        if (At<std::uint16_t>(model, 0x2e) != 0 && At<void*>(pose, 0x20) != nullptr) { // many of its bones only help the game to calculate and can be anywhere: here only where it stands, LookAtSurface does the rest
++            off = held = 0;
++            for (int i = 0; i < 3; ++i) { off = std::max(off, std::abs(placeShown.m[3][i] - 0.5f * (t->place.m[3][i] + placeBefore.m[3][i]))); held = std::max(held, 0.5f * std::abs(t->place.m[3][i] - placeBefore.m[3][i])); }
++        }
++        if (off > 0.01f && off > Flicker::MORE * held + Flicker::Least(t->place)) { flicker.Note(model, "stood beside its way", off, held, t->place.m[3]);
++        }
++    }
+     if (!wasPlace || moved2 < 1e-12f) return;
+     const auto off = std::sqrt(changed2 / moved2); // 0 the same speed, 1 from rest, 2 turned back
+     t->use = std::clamp((0.9f - off) / 0.4f, 0.0f, 1.0f);
+@@ -613,6 +690,7 @@ void NormalTaken(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     if (what == 0) {
+         auto* t = TrackOf(pose, false);
+         if (t == nullptr || t->drawn != stepNumber - 1 || t->step != t->drawn || t->model != At<std::uint8_t*>(pose, 0)) return;
++        LookAtSurface(pose, *t, true);
+         // stopped: from where the extra picture showed it to where it is
+         if ((t->what & 1) != 0) if (auto* before = bonesOf(pose, 0x10); before != nullptr) std::memcpy(before, t->next, t->bones * sizeof(Matrix));
+         if (t->card != nullptr && At<void*>(pose, 0x38) != nullptr) At<void*>(pose, 0x38) = t->card;
+@@ -620,6 +698,7 @@ void NormalTaken(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     }
+     auto* t = TrackOf(pose, false);
+     auto* card = t != nullptr && t->drawn == stepNumber - 1 && t->model == At<std::uint8_t*>(pose, 0) ? t->card : nullptr;
++    if (card != nullptr && !fresh) LookAtSurface(pose, *t, (what & 2) == 0);
+     Ahead(pose, what, fresh);
+     if (card != nullptr && !fresh && At<void*>(pose, 0x38) != nullptr) At<void*>(pose, 0x38) = card;
+ }
+@@ -629,7 +708,7 @@ void NormalTaken(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+ // is known already, and tells a jump from standing still. ANYPS5_EXTRA_LIMBS=0: his bones do not move ahead
+ struct Limbs {
+     static constexpr std::uint32_t KEEP = 2048, POINTS = 24, WAY = POINTS * 6, VALUES = WAY + 8;
+-    struct Part { std::uint8_t *pose, *model; std::uint32_t bones, first; Matrix* steps; bool seen; };
++    struct Part { std::uint8_t *pose, *model; std::uint32_t bones, first; Matrix* steps; bool seen; std::vector<Matrix> next{}; std::uint32_t nextOf = 0; };
+     std::vector<Part> parts;
+     float* seen = nullptr;            // of each step: places of some bones, their speeds, his way in the next step, how that way has changed
+     Matrix place{};                   // his, now
+@@ -640,7 +719,6 @@ struct Limbs {
+     float offMemory = 1e-3f, offSpeed = 1e-3f;
+     alignas(32) float saidMemory[POINTS * 3 + 8]{}, saidSpeed[POINTS * 3 + 8]{};
+     bool said = false;
+-    std::vector<Matrix> next;
+     static bool On() { static const bool on = Setting("ANYPS5_EXTRA_LIMBS"); return on; }
+     float* Seen(std::uint32_t step) { return seen + static_cast<std::size_t>(step % KEEP) * VALUES; }
+     static constexpr float SPEED = 4;
+@@ -749,13 +827,15 @@ struct Limbs {
+         said = true;
+         memory = offSpeed * offSpeed / (offSpeed * offSpeed + offMemory * offMemory + 1e-12f);
+     }
+-    // His bones a part of a step later, as seen from his place.
++    // His bones a part of a step later, as seen from his place. Each part keeps its own: the renderer takes them over in several threads at once.
+     const Matrix* Ahead(std::uint8_t* pose, float part) {
+         if (!On() || !said) return nullptr;
+         const auto p = std::find_if(parts.begin(), parts.end(), [&](const Part& q) { return q.pose == pose; });
+         if (p == parts.end() || steps < p->first + 3 || At<std::uint8_t*>(pose, 0) != p->model) return nullptr;
+         const auto *is = At0(*p, steps - 1), *was = At0(*p, steps - 2);
++        auto& next = p->next;
+         next.assign(is, is + p->bones);
++        p->nextOf = steps;
+         float known = 0;
+         for (const auto& l : like) if (l.step >= p->first) known += l.weight;
+         const auto mine = known > 0.999f ? memory : 0.0f;
+@@ -767,6 +847,11 @@ struct Limbs {
+         add(is, was, (1 - mine) * kept);
+         return next.data();
+     }
++    // The same, once it has been calculated for this step.
++    const Matrix* Later(const std::uint8_t* pose) const {
++        for (const auto& p : parts) if (p.pose == pose) return p.nextOf == steps && !p.next.empty() ? p.next.data() : nullptr;
++        return nullptr;
++    }
+ } limbs;
+ Matrix Times(const Matrix& a, const Matrix& b) { // first a, then b
+     Matrix out;
+@@ -811,6 +896,169 @@ void PutParts(std::uint8_t* pose, const Matrix* bones, int depth = 0) {
+         PutParts(part, t->next, depth + 1);
+     }
+ }
++// The reverse of a matrix that turns, moves and may scale.
++Matrix Undo(const Matrix& a) {
++    Matrix o{};
++    const auto& m = a.m;
++    const float c0 = m[1][1] * m[2][2] - m[1][2] * m[2][1], c1 = m[1][2] * m[2][0] - m[1][0] * m[2][2], c2 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
++    const float all = m[0][0] * c0 + m[0][1] * c1 + m[0][2] * c2;
++    if (std::abs(all) < 1e-12f) return o; // bones without a size are hidden: nothing hangs on them
++    const float d = 1 / all;
++    o.m[0][0] = c0 * d; o.m[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * d; o.m[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * d;
++    o.m[1][0] = c1 * d; o.m[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * d; o.m[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * d;
++    o.m[2][0] = c2 * d; o.m[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * d; o.m[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * d;
++    for (int i = 0; i < 3; ++i) o.m[3][i] = -(m[3][0] * o.m[0][i] + m[3][1] * o.m[1][i] + m[3][2] * o.m[2][i]);
++    o.m[3][3] = 1;
++    return o;
++}
++// Objects of their own can hang on one of Astro's bones as well: a scarf, the screen of what he holds. They must go where the bone goes, or they
++// come loose in every extra picture. The game does not say so, the steps do: such an object follows the bone exactly while the bone moves in his
++// body. A foot on the ground moves in his body as well, and all that stands around seems to follow it, on a platform even while that moves: only
++// steps in which the object itself moves, and not as evenly as before, speak for it, and it has to follow for longer than a foot stays down. What
++// has been found once is known the next time. ANYPS5_EXTRA_HANG=0: they go by their speed
++struct Holder {
++    const std::uint8_t* pose = nullptr; const std::uint8_t* model = nullptr;
++    std::uint32_t step = 0; bool seen = false;
++    std::vector<Matrix> world, before, back, own; // the bones now and one step ago; from now to then, in the world and as seen from his place
++};
++std::vector<Holder> holders;
++std::vector<std::pair<const std::uint8_t*, const std::uint8_t*>> hangers; // the models of what hangs and of what it hangs on
++bool newOnAstro = false; // something new stands exactly where he does: what he has just taken out
++void LookAtSurface(std::uint8_t* pose, const Track& t, bool still) {
++    if (!t.ownCard || t.card == nullptr || !Flicker::On()) return;
++    const auto place = At<Matrix>(pose, 0x110);
++    const bool close = std::abs(place.m[3][0] - astroNow[0]) < 1 && std::abs(place.m[3][1] - astroNow[1]) < 1 && std::abs(place.m[3][2] - astroNow[2]) < 1;
++    if (!close && (SlotOf(reinterpret_cast<std::uint64_t>(pose)) + stepNumber) % 8 != 0) return;
++    const auto *now = reinterpret_cast<const float*>(bonesOf(pose, 0x20)), *before = still ? now : reinterpret_cast<const float*>(bonesOf(pose, 0x28)), *shown = static_cast<const float*>(t.card);
++    const auto* rest = At<const Matrix* const>(t.model, 0x180);
++    if (now == nullptr || before == nullptr || rest == nullptr) return;
++    const auto least = Flicker::Least(place);
++    const auto half = _mm_set1_ps(0.5f);
++    float most = 0, moved = 0;
++    for (std::uint32_t k = 0, n = At<std::uint16_t>(t.model, 0x2e); k < n; ++k) {
++        __m128 beside[3], way[3];
++        auto a = _mm_setzero_ps(), b = _mm_setzero_ps();
++        for (int c = 0; c < 3; ++c) {
++            const auto x = _mm_loadu_ps(before + k * 12 + c * 4), y = _mm_loadu_ps(now + k * 12 + c * 4);
++            beside[c] = _mm_sub_ps(_mm_loadu_ps(shown + k * 12 + c * 4), _mm_mul_ps(_mm_add_ps(x, y), half));
++            way[c] = _mm_mul_ps(_mm_sub_ps(y, x), half);
++            a = _mm_add_ps(a, _mm_mul_ps(beside[c], beside[c]));
++            b = _mm_add_ps(b, _mm_mul_ps(way[c], way[c]));
++        }
++        alignas(16) float s[8];
++        _mm_store_ps(s, a); _mm_store_ps(s + 4, b);
++        const auto off = s[0] + s[1] + s[2] + s[3];
++        if (off < least * least || off < s[4] + s[5] + s[6] + s[7]) continue; // most of them
++        const auto at = Undo(rest[k]); // where this bone is in the model at rest: how far that place of the surface is off
++        const auto spot = _mm_setr_ps(at.m[3][0], at.m[3][1], at.m[3][2], 1);
++        float o = 0, w = 0;
++        for (int c = 0; c < 3; ++c) { const auto e = _mm_cvtss_f32(_mm_dp_ps(beside[c], spot, 0xf1)), f = _mm_cvtss_f32(_mm_dp_ps(way[c], spot, 0xf1)); o += e * e; w += f * f; }
++        if (o > most * most) { most = std::sqrt(o); moved = std::sqrt(w); }
++    }
++    if (most > Flicker::MORE * moved + least) flicker.Note(t.model, "had a torn surface", most, moved, place.m[3]);
++}
++float Apart(const Matrix& a, const Matrix& b) { // moved, or turned by as much at 20 cm
++    float most = 0;
++    for (int r = 0; r < 4; ++r) for (int i = 0; i < 3; ++i) most = std::max(most, std::abs(a.m[r][i] - b.m[r][i]) * (r < 3 ? 0.2f : 1.0f));
++    return most;
++}
++void PutHanging() {
++    static const bool on = Setting("ANYPS5_EXTRA_HANG");
++    if (!on) return;
++    for (auto& h : holders) h.seen = false;
++    for (const auto& o : astro) {
++        const auto* t = o.pose != nullptr ? TrackOf(o.pose, false) : nullptr;
++        const auto* now = o.pose != nullptr ? reinterpret_cast<const Matrix*>(bonesOf(o.pose, 8)) : nullptr;
++        if (t == nullptr || now == nullptr || t->next == nullptr || t->step != stepNumber || t->model != At<std::uint8_t*>(o.pose, 0)) continue;
++        auto h = std::find_if(holders.begin(), holders.end(), [&](const Holder& x) { return x.pose == o.pose; });
++        if (h == holders.end()) { holders.emplace_back(); h = holders.end() - 1; h->pose = o.pose; }
++        if (h->model != t->model || h->world.size() != t->bones) { h->model = t->model; h->step = 0; h->world.clear(); }
++        h->seen = true;
++        h->before.swap(h->world);
++        h->world.assign(now, now + t->bones);
++        h->back.clear();
++        if (h->step + 1 != stepNumber) h->before.clear();
++        h->step = stepNumber;
++    }
++    std::erase_if(holders, [](const Holder& h) { return !h.seen; });
++    const auto count = std::min<std::uint32_t>(closeCount.load(), closeBy.size());
++    const auto prepare = [](Holder& h) {
++        if (!h.back.empty() || h.before.empty()) return !h.before.empty();
++        const auto* t = TrackOf(h.pose, false);
++        const auto place = Times(Undo(t->place), t->placeBefore);
++        h.back.resize(h.world.size()); h.own.resize(h.world.size());
++        for (std::size_t b = 0; b < h.world.size(); ++b) { h.back[b] = Times(Undo(h.world[b]), h.before[b]); h.own[b] = Times(h.world[b], place); }
++        return true;
++    };
++    constexpr float SAME = 2e-4f, MOVED = 1e-3f, UNEVEN = 3e-4f;
++    constexpr std::uint32_t LONG = 30;
++    const auto sized = [](const Matrix& m) { return Undo(m).m[3][3] != 0; };
++    for (std::uint32_t i = 0; i < count; ++i) {
++        auto* pose = closeBy[i];
++        if (std::any_of(astro.begin(), astro.end(), [&](const Object& o) { return o.pose == pose; })) continue;
++        auto* t = TrackOf(pose, false);
++        const auto* now = reinterpret_cast<const Matrix*>(bonesOf(pose, 8));
++        if (t == nullptr || t->step != stepNumber || t->next == nullptr || now == nullptr || t->model != At<std::uint8_t*>(pose, 0)) continue;
++        bool goes = false;
++        if (Apart(t->place, t->placeBefore) > MOVED) {
++            float uneven = 0;
++            for (int i = 0; i < 3; ++i) { const auto way = t->place.m[3][i] - t->placeBefore.m[3][i]; uneven = std::max(uneven, std::abs(way - t->went[i])); t->went[i] = way; }
++            goes = t->wentIn + 1 == stepNumber && uneven > UNEVEN;
++            t->wentIn = stepNumber;
++        }
++        // the bones out of "may" that it has followed in this step, and how well; false: none, or none that has moved
++        const auto follows = [&](Holder& x, std::uint64_t (&may)[4], bool& moved, float& least) {
++            moved = false; least = 1e9f;
++            std::uint64_t any = 0;
++            for (std::uint32_t b = 0, n = std::min<std::uint32_t>(static_cast<std::uint32_t>(x.back.size()), 256); b < n; ++b) {
++                const auto bit = 1ull << (b % 64);
++                if ((may[b / 64] & bit) == 0) continue;
++                const auto off = Apart(Times(t->place, x.back[b]), t->placeBefore);
++                if (off > SAME) { may[b / 64] &= ~bit; continue; }
++                any |= bit; least = std::min(least, off);
++                moved = moved || (goes && Apart(x.own[b], x.before[b]) > MOVED);
++            }
++            return any != 0;
++        };
++        bool moved = false; float least = 0;
++        auto h = std::find_if(holders.begin(), holders.end(), [&](const Holder& x) { return x.pose == t->holder; });
++        if (t->holder != nullptr) {
++            if (h == holders.end() || !prepare(*h) || !follows(*h, t->may, moved, least)) { t->holder = nullptr; t->held = t->sought = 0; }
++            else if (moved) ++t->held;
++        }
++        if (t->holder == nullptr) {
++            if (++t->sought > 8 && t->sought % 32 != 0) continue; // it goes its own way
++            if (t->sought == 1 && std::abs(t->place.m[3][0] - astroNow[0]) < 0.004f && std::abs(t->place.m[3][1] - astroNow[1]) < 0.004f && std::abs(t->place.m[3][2] - astroNow[2]) < 0.004f) newOnAstro = true;
++            float best = 1e9f;
++            for (auto& x : holders) {
++                std::uint64_t may[4] = {~0ull, ~0ull, ~0ull, ~0ull};
++                if (!prepare(x) || !follows(x, may, moved, least) || !moved || least >= best) continue;
++                best = least; t->holder = x.pose; t->held = 1; t->since = stepNumber; std::memcpy(t->may, may, sizeof(may));
++            }
++            continue;
++        }
++        const auto pair = std::make_pair(static_cast<const std::uint8_t*>(t->model), h->model);
++        const bool usual = std::ranges::find(hangers, pair) != hangers.end();
++        if (t->held < 2 || (!usual && (t->held < 4 || stepNumber - t->since < LONG))) continue;
++        if (!usual) {
++            if (hangers.size() >= 64) hangers.erase(hangers.begin());
++            hangers.push_back(pair);
++        }
++        const auto* on2 = TrackOf(t->holder, false);
++        if (on2 == nullptr || on2->next == nullptr || on2->use <= 0) continue;
++        std::uint32_t bone = 0;
++        while (bone < 255 && (t->may[bone / 64] >> (bone % 64) & 1) == 0) ++bone;
++        if (bone >= h->world.size() || !sized(h->world[bone]) || !sized(t->place)) continue;
++        if (t->use <= 0) { std::memcpy(t->next, now, t->bones * sizeof(Matrix)); t->placeNext = t->place; }
++        const auto place = Times(Times(t->place, Undo(h->world[bone])), on2->next[bone]);
++        if (!sized(t->placeNext) || Apart(place, t->place) > 3 * Apart(t->place, t->placeBefore) + 0.02f) continue;
++        const auto more = Times(Undo(t->placeNext), place);
++        for (std::uint32_t b = 0; b < t->bones; ++b) t->next[b] = Times(t->next[b], more);
++        t->placeNext = place;
++        t->use = std::max(t->use, 1e-6f);
++        PutParts(pose, t->next);
++    }
++}
+ // Astro's way is known better than by his speed: his bones keep their own movement and get this way instead of the step's.
+ void PutAstro(const float (&way)[3], float part) {
+     const float whole[3] = {way[0] / part, way[1] / part, way[2] / part};
+@@ -855,6 +1103,7 @@ void PutAstro(const float (&way)[3], float part) {
+         _mm_storeu_ps(t->placeNext.m[3], _mm_add_ps(_mm_loadu_ps(t->placeNext.m[3]), add));
+         t->use = std::max(t->use, 1e-6f);
+     }
++    PutHanging();
+ }
+ // The extra picture; false: as the normal one has it.
+ bool ExtraTaken(std::uint8_t* pose, void* memory) {
+@@ -866,6 +1115,7 @@ bool ExtraTaken(std::uint8_t* pose, void* memory) {
+     touchedTrack[i] = t;
+     t->now = bonesOf(pose, 8);
+     t->before = bonesOf(pose, 0x10);
++    t->ownCard = false;
+     At<void*>(pose, 8) = t->next;
+     At<void*>(pose, 0x10) = t->now;
+     At<Matrix>(pose, 0x110) = t->placeNext;
+@@ -875,13 +1125,14 @@ bool ExtraTaken(std::uint8_t* pose, void* memory) {
+         auto* table = At<void**>(memory, 0);
+         auto* to = static_cast<float*>(reinterpret_cast<void* (APS5_VABI*)(void*, std::uint64_t, std::uint64_t)>(table[2])(memory, n * 48ull, 16));
+         if (to != nullptr) {
+-            const auto* later = t->limbs == limbs.steps && t->limbs != 0 ? limbs.Ahead(pose, lastPart) : nullptr;
++            const auto* later = t->limbs == limbs.steps && t->limbs != 0 ? limbs.Later(pose) : nullptr;
+             if (later != nullptr) { alignas(16) static thread_local float skins[256 * 12]; if (n <= 256) { Skin(t->model, later, skins); std::memcpy(to, skins, n * 48ull); } }
+             const auto mix = _mm_set1_ps(t->use * (lastPart));
+             if (later == nullptr || n > 256) for (std::uint32_t k = 0; k < n * 12; k += 4) { const auto a = _mm_loadu_ps(skin + k); _mm_storeu_ps(to + k, _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(a, _mm_loadu_ps(old + k)), mix))); }
+             At<void*>(pose, 0x38) = t->card;
+             At<void*>(pose, 0x30) = to;
+             t->card = to;
++            t->ownCard = true;
+         }
+     } else At<void*>(pose, 0x38) = t->card;
+     t->drawn = stepNumber;
+@@ -1000,6 +1251,16 @@ bool PrepareMemory(std::uint8_t* engine) {
+     }();
+     return ready;
+ }
++void Flicker::Lists(std::uint8_t* engine, bool extra) {
++    const auto* m = engine != nullptr && On() ? At<Memory*>(engine, 0x27df48) : nullptr;
++    const auto is = m != nullptr ? static_cast<double>(m->next - m->first) : 0;
++    if (extra) { lists[1] = is; return; }
++    const auto before = std::exchange(lists[0], is), between = std::exchange(lists[1], 0);
++    if (before > 0 && between > 0 && is > 0) {
++        const auto low = std::min(before, is), high = std::max(before, is), off = std::max(low - between, between - high);
++        if (off > 0.05 * low) Note(nullptr, between < low ? "lacked something" : "had something more", static_cast<float>(off / low), static_cast<float>((high - low) / low), astroNow);
++    }
++}
+ void NextCardMemory(std::uint8_t* engine) { // before each copy
+     if (cardMemory[CARD_MEMORIES - 1] == nullptr) return;
+     const auto next = (Now3(engine).count + 1) % 3;
+@@ -1158,7 +1419,7 @@ bool APS5_VABI StepReady(void* scope) {
+         for (int i = 0; i < 3; ++i) away += (cameraNow.p[i] - cameraBefore.p[i]) * (cameraNow.p[i] - cameraBefore.p[i]);
+         if (away > 0.5f * 0.5f || turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2] > 0.3f * 0.3f) cameraSteps = 0; // a cut
+         static int steps = 0;
+-        if (std::erase_if(astro, [&](const Object& o) { return !Alive(scene, o); }) != 0 || ++steps % 30 == 0 || astro.empty()) FindAstro(scene);
++        if (std::erase_if(astro, [&](const Object& o) { return !Alive(scene, o); }) != 0 || ++steps % 30 == 0 || astro.empty() || std::exchange(newOnAstro, false)) FindAstro(scene);
+         if (!astro.empty()) {
+             std::memcpy(astroBefore, astroNow, sizeof(astroNow));
+             std::memcpy(astroNow, &At<float>(astro[0].at, 0x120), sizeof(astroNow));
+@@ -1171,6 +1432,7 @@ bool APS5_VABI StepReady(void* scope) {
+         }
+         rules.Step();
+         watch.Step();
++        flicker.Say();
+         limbs.Step();
+     } else { cameraSteps = 0; worldSteps = 0; astroKnown = false; cameraObject = nullptr; astro.clear(); limbs.Step(); }
+     if (auto* engine = Engine(); engine != nullptr) {
+@@ -1205,6 +1467,7 @@ void Copy(std::uint8_t* app) {
+     Game<void*>(0x1d83f80, static_cast<void*>(result), static_cast<void*>(Engine())); // without the parts that cannot differ from the normal picture's
+     Game(0x1c32f50);
+     structure.Release();
++    if (extraNow) flicker.Lists(Engine(), true);
+     Game(0xb7a690, static_cast<void*>(scope));
+ }
+ 
+@@ -1355,6 +1618,7 @@ void APS5_VABI CopyDone(void* scope) {
+     Game(0xb7a690, scope);
+     StepPace::Mark(1);
+     copying = false;
++    flicker.Lists(Engine(), false);
+     if (auto* scene = MainScene(); scene != nullptr) for (std::size_t i = 0; i < movedCount; ++i) { // hidden, the renderer has not taken its pose: as if nothing had been handed over
+         auto& m = moved[i];
+         if (!std::exchange(m.handed, false) || !Alive(scene, m.is) || m.is.pose[0x1f8] == 0) continue;
+@@ -1424,7 +1688,11 @@ bool Follow(float part, double seconds) {
+     return true;
+ }
+ bool Followed() { return followed; }
+-Report Take() { return std::exchange(watch.report, {}); }
++void Note(const char* variable, const char* text) {
++    static const bool wanted = GetEnvironmentVariableA("KYTY_SLOW_LOG", nullptr, 0) != 0;
++    if (wanted) SetEnvironmentVariableA(variable, text);
++}
++Report Take() { auto r = std::exchange(watch.report, {}); r.flickers = static_cast<int>(std::exchange(flicker.all, 0)); return r; }
+ void LeaveOut() { leaveOut = true; }
+ 
+ bool Install(std::uint8_t* base) {
+diff --git a/core/libs/prx/libc/src/PictureSteps.cpp b/core/libs/prx/libc/src/PictureSteps.cpp
+index be7ec69b70ca8863fca29676d352b254625e18f1..72526e1e2eb2f99d89f15af5c6324e8a9b495ddc 100644
+--- a/core/libs/prx/libc/src/PictureSteps.cpp
++++ b/core/libs/prx/libc/src/PictureSteps.cpp
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
+ #include "prx/libc/include/PictureSteps.hpp"
+ 
+ #ifdef _WIN32
+@@ -47,9 +48,13 @@ void Tell() {
+     const auto n = StepPace::Take();
+     const auto e = ExtraPicture::Take();
+     const auto each = [](double sum, int of) { return of != 0 ? sum / of : 0.0; };
++    char text[400];
++    static unsigned minutes = 0;
++    std::snprintf(text, sizeof(text), "steps, minute %u: %d every %.2f ms, %d pictures, %d late; the game changed %d times, Astro far beside his way %d times, camera at most %.3f m, %d flickers", ++minutes, n.steps, n.apart, n.pictures, n.late, e.changed, e.astroFar, static_cast<double>(e.cameraMost), e.flickers);
++    ExtraPicture::Note("ANYPS5_LOG_STEPS", text);
+     APS5_LOG_OUT("extra pictures: %d steps every %.2f ms, %d pictures, %d late, %d over 4 ms; extra ones: %d on their own, %d left out, %d not shown, share %.2f; starts moved %d times", n.steps, n.apart, n.pictures, n.late, n.veryLate, n.waiting, n.skipped, n.dropped, n.share, n.shortened);
+     APS5_LOG_OUT("extra pictures: a step waits %.2f ms and needs %.2f (%.2f to %.2f), input read %.2f ms before; calculated %.2f, copied %.2f %.2f, drawn %.2f %.2f, finished %.2f %.2f ms after its start", n.waited, n.needed, n.least, n.most, n.inputAge, n.stage[0], n.stage[1], n.stage[2], n.stage[3], n.stage[4], n.stage[5], n.stage[6]);
+-    APS5_LOG_OUT("extra pictures: %d compared, %d changes; Astro beside his way %.4f m on average, %.3f at most, %d times far; camera %.4f and %.3f m, %d cuts; Astro at %.2f %.2f %.2f", e.compared, e.changed, each(e.astroOff, e.astros), static_cast<double>(e.astroMost), e.astroFar, each(e.cameraOff, e.cameras), static_cast<double>(e.cameraMost), e.cuts, static_cast<double>(e.place[0]), static_cast<double>(e.place[1]), static_cast<double>(e.place[2]));
++    APS5_LOG_OUT("extra pictures: %d compared, %d changes; Astro beside his way %.4f m on average, %.3f at most, %d times far; camera %.4f and %.3f m, %d cuts, %d flickers; Astro at %.2f %.2f %.2f", e.compared, e.changed, each(e.astroOff, e.astros), static_cast<double>(e.astroMost), e.astroFar, each(e.cameraOff, e.cameras), static_cast<double>(e.cameraMost), e.cuts, e.flickers, static_cast<double>(e.place[0]), static_cast<double>(e.place[1]), static_cast<double>(e.place[2]));
+ }
+ 
+ void APS5_VABI Frame(void* app) {

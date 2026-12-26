@@ -57,7 +57,11 @@ namespace PlayroomNative
             new[] { "mouseGyroScale", "0.5" },       // 0.1 .. 3, strength of that tilt   -> ANYPS5_MOUSE_GYRO_SCALE
             new[] { "touchKey", "Left Alt" },        // held with the mouse captured: the mouse swipes the touchpad -> ANYPS5_MOUSE_TOUCH_KEY
             new[] { "stickGyro", "1" },              // 1: pads without motion sensors: Back + right stick turns it -> ANYPS5_STICK_GYRO
-            new[] { "microphone", "" },              // empty: Windows default; else a capture device name -> ANYPS5_AUDIO_IN_DEVICE
+            new[] { "volume", "100" },               // 0 .. 100 %, all sound except the controller's speaker -> ANYPS5_VOLUME
+            new[] { "speaker", "" },                 // empty: Windows default; else a playback device name -> ANYPS5_AUDIO_DEVICE
+            new[] { "padSpeaker", "100" },           // 0 .. 200 %, the sounds of the controller's speaker  -> ANYPS5_PAD_SPEAKER_VOLUME
+            new[] { "muteInBackground", "0" },       // 1: silent while another window is in front -> ANYPS5_MUTE_ON_FOCUS_LOSS
+            new[] { "microphone", "dualsense" },     // dualsense: the controller's own while it is there | empty: Windows default | a capture device name -> ANYPS5_AUDIO_IN_DEVICE
             new[] { "rumble", "100" },               // 0 .. 100 %                   -> ANYPS5_RUMBLE
             new[] { "padHaptics", "0" },            // 0 .. 100 %, the DualSense's fine haptics on other pads' motors -> ANYPS5_HAPTICS_RUMBLE
             new[] { "triggerStrength", "66" },       // 0 .. 100 % adaptive trigger effects (PS5 default: Medium) -> ANYPS5_TRIGGER_STRENGTH
@@ -361,10 +365,19 @@ namespace PlayroomNative
             var touchKey = settings["touchKey"].Trim();
             if (touchKey.Length > 0 && touchKey != "off") env["ANYPS5_MOUSE_TOUCH_KEY"] = touchKey;
             if (settings["stickGyro"] != "0") { env["ANYPS5_STICK_GYRO"] = "1"; env["ANYPS5_STICK_TOUCH"] = "1"; env["ANYPS5_TILT_TOGGLE"] = "1"; }
+            // The engine takes the Windows default while the chosen speakers are not there, and goes back to them.
+            var speaker = settings["speaker"].Trim();
+            if (speaker.Length > 0) env["ANYPS5_AUDIO_DEVICE"] = speaker;
+            if (settings["muteInBackground"] == "1") env["ANYPS5_MUTE_ON_FOCUS_LOSS"] = "1";
             // A microphone that is not plugged in now would leave the game without one: use the Windows default then.
             var microphone = settings["microphone"].Trim();
-            if (microphone.Length > 0 && Microphones.Names().Contains(microphone)) env["ANYPS5_AUDIO_IN_DEVICE"] = microphone;
+            if (microphone == "dualsense" || (microphone.Length > 0 && AudioDevices.Microphones().Contains(microphone))) env["ANYPS5_AUDIO_IN_DEVICE"] = microphone;
             // Slider values may be stored as decimals ("0.0", "66.0") by RecompLauncher: read them as numbers and round.
+            int volume;
+            if (Whole(settings["volume"], out volume) && volume >= 0 && volume < 100) env["ANYPS5_VOLUME"] = volume.ToString(CultureInfo.InvariantCulture);
+            int padSpeaker;
+            if (Whole(settings["padSpeaker"], out padSpeaker) && padSpeaker != 100)
+                env["ANYPS5_PAD_SPEAKER_VOLUME"] = Math.Max(0, Math.Min(200, padSpeaker)).ToString(CultureInfo.InvariantCulture);
             int rumble;
             if (Whole(settings["rumble"], out rumble) && rumble >= 0 && rumble < 100) env["ANYPS5_RUMBLE"] = rumble.ToString(CultureInfo.InvariantCulture);
             int padHaptics;

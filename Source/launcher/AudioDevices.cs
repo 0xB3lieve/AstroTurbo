@@ -1,4 +1,4 @@
-// PlayroomNative launcher: the PC's microphones, by the names the game's audio library (SDL, WASAPI) gives them.
+// PlayroomNative launcher: the PC's speakers and microphones, by the names the game's audio library (SDL, WASAPI) gives them.
 // License: GPL-2.0-only (see LICENSE).
 using System;
 using System.Collections.Generic;
@@ -6,11 +6,17 @@ using System.Runtime.InteropServices;
 
 namespace PlayroomNative
 {
-    static class Microphones
+    static class AudioDevices
     {
-        // Friendly names of the active capture devices ("Microphone (USB Audio)"); empty when Windows lists none.
-        // SDL opens a device by exactly this name, so it is what ANYPS5_AUDIO_IN_DEVICE takes.
-        public static List<string> Names()
+        // Friendly names of the active devices ("Speakers (USB Audio)"); empty when Windows lists none.
+        // SDL opens a device by exactly this name, so it is what ANYPS5_AUDIO_DEVICE and ANYPS5_AUDIO_IN_DEVICE take.
+        public static List<string> Speakers() { return Names(EDataFlowRender); }
+        public static List<string> Microphones() { return Names(EDataFlowCapture); }
+        // The Windows default, or null when there is none.
+        public static string DefaultSpeaker() { return Default(EDataFlowRender); }
+        public static string DefaultMicrophone() { return Default(EDataFlowCapture); }
+
+        static List<string> Names(int kind)
         {
             var names = new List<string>();
             IMMDeviceEnumerator enumerator = null;
@@ -18,25 +24,15 @@ namespace PlayroomNative
             try
             {
                 enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-                if (enumerator.EnumAudioEndpoints(EDataFlowCapture, DeviceStateActive, out devices) != 0) return names;
+                if (enumerator.EnumAudioEndpoints(kind, DeviceStateActive, out devices) != 0) return names;
                 uint count;
                 devices.GetCount(out count);
                 for (uint index = 0; index < count; ++index)
                 {
                     IMMDevice device;
                     if (devices.Item(index, out device) != 0) continue;
-                    IPropertyStore store;
-                    if (device.OpenPropertyStore(StgmRead, out store) == 0)
-                    {
-                        var key = FriendlyNameKey;
-                        PropVariant value;
-                        if (store.GetValue(ref key, out value) == 0)
-                        {
-                            if (value.vt == VtLpwstr && value.pointer != IntPtr.Zero) names.Add(Marshal.PtrToStringUni(value.pointer));
-                            PropVariantClear(ref value);
-                        }
-                        Marshal.ReleaseComObject(store);
-                    }
+                    var name = NameOf(device);
+                    if (name != null) names.Add(name);
                     Marshal.ReleaseComObject(device);
                 }
             }
@@ -50,7 +46,42 @@ namespace PlayroomNative
             return names;
         }
 
+        static string Default(int kind)
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice device = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                return enumerator.GetDefaultAudioEndpoint(kind, RoleConsole, out device) == 0 ? NameOf(device) : null;
+            }
+            catch (COMException) { return null; }
+            finally
+            {
+                if (device != null) Marshal.ReleaseComObject(device);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
+        }
+
+        static string NameOf(IMMDevice device)
+        {
+            IPropertyStore store;
+            if (device.OpenPropertyStore(StgmRead, out store) != 0) return null;
+            try
+            {
+                var key = FriendlyNameKey;
+                PropVariant value;
+                if (store.GetValue(ref key, out value) != 0) return null;
+                var name = value.vt == VtLpwstr && value.pointer != IntPtr.Zero ? Marshal.PtrToStringUni(value.pointer) : null;
+                PropVariantClear(ref value);
+                return name;
+            }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+
+        const int EDataFlowRender = 0;
         const int EDataFlowCapture = 1;
+        const int RoleConsole = 0;
         const int DeviceStateActive = 1;
         const int StgmRead = 0;
         const ushort VtLpwstr = 31;
@@ -72,6 +103,7 @@ namespace PlayroomNative
         interface IMMDeviceEnumerator
         {
             [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
+            [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
         }
 
         [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

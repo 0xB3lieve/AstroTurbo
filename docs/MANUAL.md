@@ -14,7 +14,8 @@ settings live in `PlayroomNative.settings.json` beside it, a JSON file you can a
 |---|---|
 | Play | **Play**, dump folder or `.zar`, Convert / Update, Saves, Logs, **Prepare shaders** (does now what the first start, and the first one after a graphics driver update, do on their own), your graphics card and what it can do (DLSS, GTX mode), Xbox controller tips |
 | Graphics | resolution (follow the display, 1080p, 1440p, 4K or any `WIDTHxHEIGHT`), aspect ratio (16:9, 16:10, 21:9, 21:10), window / fullscreen / borderless, frame rate (60, 120 or 30), VSync, upscale type (game TAA or DLSS on NVIDIA RTX), DLSS mode, output filter (FSR 1, CMAA2, sharpening), HDR, stretch, NVIDIA DLSS indicator switch |
-| Controls | Xbox / other pads (Back + sticks for tilt and touchpad), player 1 = last used controller, adaptive trigger strength, vibration and Xbox pad haptics (sliders), tilt angle, microphone, mouse camera speed, touchpad swipe with the mouse (free cursor, or a held key), mouse tilt and its strength |
+| Audio | volume, speakers or headphones, silence while another window is in front, volume of the controller's own speaker, microphone |
+| Controls | Xbox / other pads (Back + sticks for tilt and touchpad), player 1 = last used controller, adaptive trigger strength, vibration and Xbox pad haptics (sliders), tilt angle, mouse camera speed, touchpad swipe with the mouse (free cursor, or a held key), mouse tilt and its strength |
 | Advanced | game language, performance overlay, shader-compiling mode, GPU, hardware ray tracing (kept off on GTX 16 cards, off by default on AMD Radeon; off skips the game's ray tracing, so some reflections go missing), "Compiling shaders" notice, frame-time recording |
 | About | version, credits, links |
 
@@ -54,7 +55,7 @@ DLSS support is the work of [miomjon](https://github.com/miomjon/PlayroomNative-
   sliding on the touchpad), **hold Back and flick the left stick** in that direction: the finger starts in the middle
   of the touchpad and follows the stick; Astro does not walk meanwhile.
 - **Vibration**: the launcher's "Vibration" slider scales every controller. On Xbox and other pads the DualSense's fine
-  haptics reach the motors at the "Xbox pad haptics" percent (default 20, `ANYPS5_HAPTICS_RUMBLE`); the game's own
+  haptics reach the motors at the "Xbox pad haptics" percent (off by default, `ANYPS5_HAPTICS_RUMBLE`); the game's own
   rumble keeps the "Vibration" strength.
 - **Adaptive triggers** (DualSense): "Trigger effects" in the launcher sets their strength like the PS5's own "Trigger
   Effect Intensity": Off, Weak (33%), **Medium (66%, the PS5's default)**, Strong (100%), set with a slider from 0 to 100. Before
@@ -63,8 +64,9 @@ DLSS support is the work of [miomjon](https://github.com/miomjon/PlayroomNative-
   KytyPS5 found, KytyPS5/KytyPS5#1132): before, gacha capsules did not break on R2.
 - **Tilt angle**: how far Back + right stick or the mouse tilts at full deflection (10-90 degrees, default 45); lower is
   finer for balancing sections.
-- **Microphone** (blowing in a few places): the Windows default, or the one chosen in the launcher (a headset, a webcam,
-  a DualSense on USB). One that is not plugged in when the game starts falls back to the Windows default.
+- **Microphone** (blowing in a few places; launcher, Audio): the DualSense's own while it is connected by USB, or else the
+  Windows default. You can also choose another one (a headset, a webcam). One that is not plugged in when the game starts
+  falls back to the Windows default. The DualSense's microphone does not work over Bluetooth.
 - **Keyboard and mouse** (PC style):
   - WASD to move, Space to jump, left mouse button to punch.
   - Press the **middle mouse button** (or F7) to use the mouse as the camera.
@@ -72,6 +74,14 @@ DLSS support is the work of [miomjon](https://github.com/miomjon/PlayroomNative-
     **Left Alt** (the launcher's "Touchpad key") and move the mouse.
   - F11 for fullscreen, F10 for the performance overlay.
   - Full table: [BUILD.md](../BUILD.md#keyboard-and-mouse).
+
+## Sound
+
+- **Volume** (launcher, Audio) covers music, voices and effects. While playing: F5 quieter, F6 louder, F8 mute.
+- **Speakers or headphones**: the Windows default, or a device of your choice. While that one is missing, the game plays on
+  the Windows default.
+- **Controller's speaker**: 0 to 200% for the sounds that come from the DualSense itself; loud ones can distort above 100%.
+  With other controllers these sounds play on your speakers, at this volume.
 
 ## Dumps packed as .zar
 
