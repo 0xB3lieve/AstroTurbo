@@ -1,0 +1,1045 @@
+diff --git a/core/libs/prx/libc/include/AnimationClips.hpp b/core/libs/prx/libc/include/AnimationClips.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..711db0c73d9f680cc054d7a263f568732eadee94
+--- /dev/null
++++ b/core/libs/prx/libc/include/AnimationClips.hpp
+@@ -0,0 +1,311 @@
++#pragma once
++// The game's own animation clips of one character, read from its files on the player's disk (PlayStation Edge animations, 60 frames a second).
++// Whoever wants to know how a movement goes on finds the moment that looks like now, and the clip has the next frame. Nothing of the engine is
++// needed here, so a test can run every clip without the game and uses this file as it is.
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++#include <xmmintrin.h>
++#include <emmintrin.h>
++
++namespace AnimationClips {
++struct Matrix { float m[4][4]; };
++inline Matrix Times(const Matrix& a, const Matrix& b) { // first a, then b
++    Matrix o;
++    for (int r = 0; r < 4; ++r) {
++        auto x = _mm_mul_ps(_mm_set1_ps(a.m[r][0]), _mm_loadu_ps(b.m[0]));
++        for (int k = 1; k < 4; ++k) x = _mm_add_ps(x, _mm_mul_ps(_mm_set1_ps(a.m[r][k]), _mm_loadu_ps(b.m[k])));
++        _mm_storeu_ps(o.m[r], x);
++    }
++    return o;
++}
++struct Joint { float turn[4], place[3], size[3]; };
++struct Skeleton {
++    int joints = 0;
++    std::vector<int> order, parent;
++    std::vector<char> alone; // its parent's size does not reach it
++    std::vector<Joint> rest;
++    bool Read(const std::vector<std::uint8_t>& b) {
++        const auto u16 = [&](std::size_t at) { return at + 2 <= b.size() ? static_cast<int>(b[at] | b[at + 1] << 8) : 0; };
++        const auto u32 = [&](std::size_t at) { return static_cast<std::size_t>(u16(at)) | static_cast<std::size_t>(u16(at + 2)) << 16; };
++        if (b.size() < 0x40 || std::memcmp(b.data(), "60SE", 4) != 0) return false;
++        joints = u16(0x10);
++        const auto base = 0x18 + u32(0x18);
++        if (joints <= 0 || joints > 256 || base + static_cast<std::size_t>(joints) * 48 > b.size()) return false;
++        parent.assign(joints, -1); alone.assign(joints, 0); rest.resize(joints); order.clear();
++        std::vector<char> known(joints, 0);
++        for (std::size_t at = 0x40; at + 4 <= base && static_cast<int>(order.size()) < joints; at += 4) {
++            const int c = u16(at), p = u16(at + 2);
++            if (c >= joints || known[c] != 0) continue;
++            known[c] = 1; order.push_back(c);
++            if (p != 0x7fff) { parent[c] = p & 0x7fff; alone[c] = static_cast<char>(p >> 15); if (parent[c] >= joints || known[parent[c]] == 0) return false; }
++        }
++        for (int j = 0; j < joints; ++j) {
++            float x[12]; std::memcpy(x, b.data() + base + static_cast<std::size_t>(j) * 48, 48);
++            std::copy_n(x, 4, rest[j].turn); std::copy_n(x + 4, 3, rest[j].place); std::copy_n(x + 8, 3, rest[j].size);
++        }
++        return static_cast<int>(order.size()) == joints;
++    }
++    // Every joint as seen from the character's place. What the clip moves the character itself by (joint 1) the game takes out and gives to his place.
++    void Pose(const Joint* pose, Matrix* all, Matrix* own = nullptr) const {
++        for (const int j : order) {
++            const auto& p = pose[j];
++            const float x = p.turn[0], y = p.turn[1], z = p.turn[2], w = p.turn[3];
++            Matrix l{};
++            l.m[0][0] = 1 - 2 * (y * y + z * z); l.m[0][1] = 2 * (x * y + z * w); l.m[0][2] = 2 * (x * z - y * w);
++            l.m[1][0] = 2 * (x * y - z * w); l.m[1][1] = 1 - 2 * (x * x + z * z); l.m[1][2] = 2 * (y * z + x * w);
++            l.m[2][0] = 2 * (x * z + y * w); l.m[2][1] = 2 * (y * z - x * w); l.m[2][2] = 1 - 2 * (x * x + y * y);
++            const int f = parent[j];
++            for (int r = 0; r < 3; ++r) for (int i = 0; i < 3; ++i) {
++                l.m[r][i] *= p.size[r];
++                if (f >= 0 && alone[j] != 0) { const float g = pose[f].size[i]; l.m[r][i] /= std::abs(g) < 1e-6f ? 1e-6f : g; }
++            }
++            for (int i = 0; i < 3; ++i) l.m[3][i] = p.place[i];
++            l.m[3][3] = 1;
++            all[j] = f < 0 ? l : Times(l, all[f]);
++        }
++        if (joints < 2 || parent[1] != 0) return;
++        const auto o = all[1];
++        if (own != nullptr) *own = o;
++        float size = 1e-20f;
++        for (int c = 0; c < 3; ++c) size += o.m[0][c] * o.m[0][c];
++        Matrix back{};
++        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) back.m[r][c] = o.m[c][r] / size;
++        for (int c = 0; c < 3; ++c) back.m[3][c] = -(o.m[3][0] * back.m[0][c] + o.m[3][1] * back.m[1][c] + o.m[3][2] * back.m[2][c]);
++        back.m[3][3] = 1;
++        for (int j = 1; j < joints; ++j) { int f = j; while (f > 1) f = parent[f]; if (f == 1) all[j] = Times(all[j], back); }
++    }
++};
++struct Clip {
++    std::string name;
++    std::vector<std::uint8_t> b;
++    int frames = 0, first = 0; // first: its first frame in the library
++    bool loop = false;
++    struct Channel { int joint, kind; std::size_t at; };        // what stays the same: kind 0 turn, 1 place, 2 size
++    std::vector<Channel> still;
++    std::array<std::vector<int>, 3> moves;                      // the joints that move, by kind
++    struct Set { int first, more; std::size_t start, rest; std::array<std::size_t, 3> sizes, restSizes; };
++    std::vector<Set> sets;
++    static void Turn(const std::uint8_t* p, float* q) { // 48 bits: the three smaller parts with 15 bits each, then which is the largest
++        std::uint64_t v = 0;
++        for (int i = 0; i < 6; ++i) v = v << 8 | p[i];
++        const int most = static_cast<int>(v & 3);
++        float all = 0;
++        for (int i = 0, k = 0; i < 4; ++i) {
++            if (i == most) continue;
++            q[i] = (static_cast<float>(v >> (32 - 15 * k) & 0x7fff) - 16383.0f) / 16383.0f * 0.70710678f;
++            all += q[i] * q[i]; ++k;
++        }
++        q[most] = std::sqrt(std::max(0.0f, 1 - all));
++    }
++    bool Read(int joints) {
++        const auto u16 = [&](std::size_t at) { return at + 2 <= b.size() ? static_cast<int>(b[at] | b[at + 1] << 8) : 0; };
++        const auto u32 = [&](std::size_t at) { return static_cast<std::size_t>(u16(at)) | static_cast<std::size_t>(u16(at + 2)) << 16; };
++        const auto place = [&](int i) { const auto at = 0x28 + static_cast<std::size_t>(i) * 4; const auto o = u32(at); return o != 0 ? at + o : 0; };
++        if (b.size() < 0x70 || std::memcmp(b.data(), "80AE", 4) != 0 || u16(0x0e) != joints) return false;
++        frames = u16(0x10);
++        const int count = u16(0x12);
++        std::array<int, 8> n{}; // what stays: turns, places, sizes, others; what moves: the same
++        for (int i = 0; i < 8; ++i) n[i] = u16(0x16 + static_cast<std::size_t>(i) * 2);
++        const auto end = place(6);
++        std::size_t at = 0x60;
++        for (int i = 0; i < 8; ++i) {
++            for (int k = 0; k < n[i]; ++k) {
++                const int joint = u16(at + static_cast<std::size_t>(k) * 2);
++                if (i % 4 == 3) continue;
++                if (joint >= joints) return false;
++                if (i < 4) still.push_back({joint, i, place(6 + i) + static_cast<std::size_t>(k) * (i == 0 ? 6 : 12)}); else moves[i - 4].push_back(joint);
++            }
++            at += static_cast<std::size_t>((n[i] + 3) / 4 * 4) * 2;
++            if (i % 4 != 3) while (at + 2 <= end && u16(at) == joints) at += 2;
++        }
++        const auto size = [&](int kind) { return moves[kind].size() * (kind == 0 ? 6 : 12); };
++        for (int i = 0; i < count; ++i) {
++            const auto where = place(4) + static_cast<std::size_t>(i) * 8, when = place(5) + static_cast<std::size_t>(i) * 4;
++            Set s{u16(when), u16(when + 2), u32(where + 4) + 32, 0, {}, {}};
++            for (int k = 0; k < 3; ++k) { s.sizes[k] = u32(s.start - 32 + static_cast<std::size_t>(k) * 4); s.restSizes[k] = u32(s.start - 16 + static_cast<std::size_t>(k) * 4); if (s.sizes[k] < size(k) || (s.more > 0 && s.restSizes[k] < size(k) * s.more)) return false; }
++            const auto keys = (static_cast<std::size_t>(n[4] + n[5] + n[6] + n[7]) * s.more + 7) / 8; // which frames have a value of their own: all
++            s.rest = s.start + s.sizes[0] + s.sizes[1] + s.sizes[2] + u32(s.start - 20);
++            if (s.rest + keys + (s.more > 0 ? s.restSizes[0] + s.restSizes[1] + size(2) * s.more : 0) > b.size() + 64) return false;
++            for (std::size_t k = 0; k < static_cast<std::size_t>(n[4] + n[5] + n[6] + n[7]) * s.more; ++k) if (s.rest + k / 8 >= b.size() || (b[s.rest + k / 8] >> (7 - k % 8) & 1) == 0) return false;
++            s.rest += keys;
++            sets.push_back(s);
++        }
++        for (const auto& c : still) if (c.at + (c.kind == 0 ? 6 : 12) > b.size()) return false;
++        return frames > 0 && !sets.empty() && sets.back().first + sets.back().more + 1 >= frames;
++    }
++    void Frame(int f, const Skeleton& skeleton, Joint* out) const {
++        std::copy(skeleton.rest.begin(), skeleton.rest.end(), out);
++        const auto put = [&](int joint, int kind, std::size_t at) {
++            if (at + (kind == 0 ? 6 : 12) > b.size()) return;
++            if (kind == 0) Turn(&b[at], out[joint].turn); else std::memcpy(kind == 1 ? out[joint].place : out[joint].size, &b[at], 12);
++        };
++        for (const auto& c : still) put(c.joint, c.kind, c.at);
++        auto s = std::upper_bound(sets.begin(), sets.end(), f, [](int a, const Set& x) { return a < x.first; });
++        if (s != sets.begin()) --s;
++        const int in = std::clamp(f - s->first, 0, s->more);
++        auto at = in == 0 ? s->start : s->rest;
++        for (int kind = 0; kind < 3; ++kind) {
++            const std::size_t one = kind == 0 ? 6 : 12;
++            for (std::size_t k = 0; k < moves[kind].size(); ++k) put(moves[kind][k], kind, at + (in == 0 ? k : k * s->more + in - 1) * one);
++            at += in == 0 ? s->sizes[kind] : s->restSizes[kind];
++        }
++    }
++};
++// All clips of a character and a fast, exact search in them.
++class Library {
++public:
++    static constexpr int LOOKS = 6 * 24, ROUGH = 8;
++    std::atomic<bool> ready{false};
++    int frames = 0;
++    std::vector<Clip> clips;
++    Skeleton skeleton;
++    std::vector<int> joint;                                      // of each bone, -1: a helper that no clip moves
++    std::vector<Matrix> helpers;                                 // where those are
++    std::vector<int> spots;                                      // the bones that say what he looks like
++    float speed = 4;                                             // how much a speed counts against a place
++    struct Near { int frame = -1; float gap = 1e30f; };
++    static bool ReadFile(const std::filesystem::path& path, std::vector<std::uint8_t>& to) {
++        std::error_code error;
++        const auto size = std::filesystem::file_size(path, error);
++        if (error || size == 0 || size > (64u << 20)) return false;
++        auto* f =
++#if defined(_WIN32)
++            _wfopen(path.c_str(), L"rb");
++#else
++            std::fopen(path.c_str(), "rb");
++#endif
++        if (f == nullptr) return false;
++        to.resize(static_cast<std::size_t>(size));
++        const bool all = std::fread(to.data(), 1, to.size(), f) == to.size();
++        std::fclose(f);
++        return all;
++    }
++    bool Load(const std::filesystem::path& folder, const std::string& character) {
++        std::vector<std::uint8_t> file;
++        std::error_code error;
++        if (!ReadFile(folder / (character + ".skel"), file) || !skeleton.Read(file)) return false;
++        for (const int j : joint) if (j >= skeleton.joints) return false;
++        std::vector<std::filesystem::path> names;
++        for (std::filesystem::directory_iterator i(folder, error), end; !error && i != end; i.increment(error)) {
++            const auto name = i->path().filename().string();
++            if (name.starts_with(character + "_anim_") && name.ends_with(".anim")) names.push_back(i->path());
++        }
++        std::sort(names.begin(), names.end());
++        for (const auto& name : names) {
++            Clip c;
++            c.name = name.stem().string().substr(character.size() + 6);
++            if (!ReadFile(name, c.b) || !c.Read(skeleton.joints)) continue;
++            c.first = frames; frames += c.frames;
++            clips.push_back(std::move(c));
++        }
++        return Index();
++    }
++    const Clip& Of(int frame) const { return *(std::upper_bound(clips.begin(), clips.end(), frame, [](int a, const Clip& c) { return a < c.first; }) - 1); }
++    // All bones in this frame, as seen from his place.
++    void Bones(int frame, Matrix* out) const {
++        const auto& c = Of(frame);
++        std::array<Joint, 256> pose; std::array<Matrix, 256> all;
++        c.Frame(frame - c.first, skeleton, pose.data());
++        skeleton.Pose(pose.data(), all.data());
++        for (std::size_t b = 0; b < joint.size(); ++b) out[b] = joint[b] >= 0 ? all[joint[b]] : helpers[b];
++    }
++    int Next(int frame) const { const auto& c = Of(frame); return frame + 1 < c.first + c.frames ? frame + 1 : c.loop && c.frames > 1 ? c.first + 1 : -1; }
++    // The three frames that look most like this: the places of the spots, then their speeds times "speed". Only gaps below the given ones count;
++    // "last" are the ones found before.
++    void Find(const float* looks, std::array<Near, 3>& best, std::array<int, 3>& last, int skip = -1) const {
++        float rough[ROUGH];
++        for (int r = 0; r < ROUGH; ++r) { rough[r] = 0; for (int i = 0; i < width; ++i) rough[r] += axes[static_cast<std::size_t>(r) * LOOKS + i] * (looks[i] - middle[i]); }
++        const auto add = [&](int f) {
++            const auto g = Gap(looks, f);
++            if (g >= best[2].gap || f == best[0].frame || f == best[1].frame || f == best[2].frame) return;
++            int at = 2;
++            for (; at > 0 && g < best[at - 1].gap; --at) best[at] = best[at - 1];
++            best[at] = {f, g};
++        };
++        const auto fits = [&](int f) { return f >= 0 && f < frames && good[f] != 0 && of[f] != skip; };
++        for (const int f : last) for (int d = -2; d <= 3; ++d) if (fits(f + d)) add(f + d); // most often it just goes on
++        const auto a = _mm_loadu_ps(rough), b = _mm_loadu_ps(rough + 4);
++        for (int f = 0; f < frames; ++f) {
++            const auto x = _mm_sub_ps(_mm_loadu_ps(&coarse[static_cast<std::size_t>(f) * ROUGH]), a), y = _mm_sub_ps(_mm_loadu_ps(&coarse[static_cast<std::size_t>(f) * ROUGH + 4]), b);
++            auto s = _mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y));
++            s = _mm_add_ps(s, _mm_movehl_ps(s, s)); s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
++            if (_mm_cvtss_f32(s) * 0.999f < best[2].gap && fits(f)) add(f); // the gap is never smaller than the rough one
++        }
++        for (int i = 0; i < 3; ++i) last[i] = best[i].frame;
++    }
++    int width = 0;                                               // numbers per look
++    const float* Look(int f) const { return &looks_[static_cast<std::size_t>(f) * width]; }
++private:
++    std::vector<float> looks_, coarse, axes, middle;
++    std::vector<char> good;                                      // has a frame after it
++    std::vector<int> of;
++    float Gap(const float* a, int f) const {
++        const auto* b = Look(f);
++        auto s = _mm_setzero_ps();
++        for (int i = 0; i < width; i += 4) { const auto d = _mm_sub_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)); s = _mm_add_ps(s, _mm_mul_ps(d, d)); }
++        alignas(16) float t[4]; _mm_store_ps(t, s);
++        return t[0] + t[1] + t[2] + t[3];
++    }
++    bool Index() {
++        if (frames < 100 || spots.empty() || spots.size() % 2 != 0) return false;
++        const int n = static_cast<int>(spots.size()) * 3;
++        width = n * 2;
++        if (width > LOOKS) return false;
++        looks_.resize(static_cast<std::size_t>(frames) * width); good.assign(frames, 0); of.resize(frames);
++        std::vector<Matrix> bones(joint.size());
++        for (std::size_t c = 0; c < clips.size(); ++c) {
++            auto& clip = clips[c];
++            const auto at = [&](int f) { return &looks_[static_cast<std::size_t>(clip.first + f) * width]; };
++            for (int f = 0; f < clip.frames; ++f) {
++                Bones(clip.first + f, bones.data());
++                for (std::size_t s = 0; s < spots.size(); ++s) std::copy_n(bones[spots[s]].m[3], 3, at(f) + s * 3);
++                of[clip.first + f] = static_cast<int>(c);
++            }
++            float gap = 0;
++            for (int i = 0; i < n; ++i) gap = std::max(gap, std::abs(at(0)[i] - at(clip.frames - 1)[i]));
++            clip.loop = clip.frames > 8 && gap < 0.05f; // ends where it starts
++            for (int f = 0; f < clip.frames; ++f) {
++                const auto* before = f > 0 ? at(f - 1) : clip.loop ? at(clip.frames - 2) : nullptr;
++                for (int i = 0; i < n; ++i) at(f)[n + i] = before != nullptr ? speed * (at(f)[i] - before[i]) : 0;
++                good[clip.first + f] = f + 1 < clip.frames || clip.loop;
++            }
++        }
++        // the eight directions in which the frames differ most: how far apart two are along them is never more than how far apart they are
++        middle.assign(width, 0);
++        int count = 0;
++        for (int f = 0; f < frames; f += 7, ++count) for (int i = 0; i < width; ++i) middle[i] += std::clamp(Look(f)[i], -10.0f, 10.0f);
++        for (auto& m : middle) m /= static_cast<float>(count);
++        std::vector<double> spread(static_cast<std::size_t>(width) * width, 0.0);
++        for (int f = 0; f < frames; f += 7) for (int i = 0; i < width; ++i) { const double a = std::clamp(Look(f)[i] - middle[i], -10.0f, 10.0f); for (int k = 0; k < width; ++k) spread[static_cast<std::size_t>(i) * width + k] += a * std::clamp(Look(f)[k] - middle[k], -10.0f, 10.0f); }
++        std::vector<double> v(static_cast<std::size_t>(ROUGH) * width), w(v.size());
++        for (std::size_t i = 0; i < v.size(); ++i) v[i] = static_cast<double>((i * 2654435761u >> 7) % 1000) / 1000 - 0.5;
++        const auto apart = [&](std::vector<double>& x) { // of length one and at right angles to each other
++            for (int r = 0; r < ROUGH; ++r) {
++                auto* a = &x[static_cast<std::size_t>(r) * width];
++                for (int twice = 0; twice < 2; ++twice) for (int q = 0; q < r; ++q) { const auto* b = &x[static_cast<std::size_t>(q) * width]; double s = 0; for (int i = 0; i < width; ++i) s += a[i] * b[i]; for (int i = 0; i < width; ++i) a[i] -= s * b[i]; }
++                double l = 1e-300; for (int i = 0; i < width; ++i) l += a[i] * a[i];
++                l = 1 / std::sqrt(l); for (int i = 0; i < width; ++i) a[i] *= l;
++            }
++        };
++        apart(v);
++        for (int turn = 0; turn < 30; ++turn) {
++            for (int r = 0; r < ROUGH; ++r) for (int i = 0; i < width; ++i) { double s = 0; for (int k = 0; k < width; ++k) s += spread[static_cast<std::size_t>(i) * width + k] * v[static_cast<std::size_t>(r) * width + k]; w[static_cast<std::size_t>(r) * width + i] = s; }
++            v = w; apart(v);
++        }
++        axes.assign(static_cast<std::size_t>(ROUGH) * LOOKS, 0);
++        for (int r = 0; r < ROUGH; ++r) for (int i = 0; i < width; ++i) axes[static_cast<std::size_t>(r) * LOOKS + i] = static_cast<float>(v[static_cast<std::size_t>(r) * width + i]);
++        coarse.resize(static_cast<std::size_t>(frames) * ROUGH);
++        for (int f = 0; f < frames; ++f) for (int r = 0; r < ROUGH; ++r) { double s = 0; for (int i = 0; i < width; ++i) s += v[static_cast<std::size_t>(r) * width + i] * (Look(f)[i] - middle[i]); coarse[static_cast<std::size_t>(f) * ROUGH + r] = static_cast<float>(s); }
++        ready.store(true, std::memory_order_release);
++        return true;
++    }
++};
++}
+diff --git a/core/libs/prx/libc/include/MoveLog.hpp b/core/libs/prx/libc/include/MoveLog.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..72a55ce257fa474b6f9957382f6f36fce1bb293b
+--- /dev/null
++++ b/core/libs/prx/libc/include/MoveLog.hpp
+@@ -0,0 +1,183 @@
++#pragma once
++// A playthrough's movements in a file, small enough for hours: Astro's bones as the animation gives them, his place and the camera after each step
++// of the game, and every extra picture that showed something beside its way. With that, what was played can be repeated through
++// any later version of the prediction (Read, at the end). The game only copies into a buffer; a thread of the lowest priority packs and writes. When it cannot keep
++// up, steps are left out and counted: the game never waits. Written with KYTY_SLOW_LOG, next to that file; ANYPS5_LOG_MOVES=0: not at all
++#include <windows.h>
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace MoveLog {
++enum Kind : std::uint32_t { STEP = 1, PART = 2, BESIDE = 3 };
++struct Head { std::uint32_t bytes; Kind kind; std::uint32_t step; float seconds; }; // bytes with this
++struct Step { float place[16], way[3], camera[12]; std::uint32_t flags; float memory, kept; std::int32_t frame; float gap; }; // flags: 1 no cut, 2 he is where he was; frame: of the clips that looks most like him
++struct Part { std::uint32_t index, bones; char name[40]; }; // then the bones: written, their first twelve numbers with 1/4096 as the change of the change
++struct Beside { char name[40], what[24], doing[40]; std::int32_t bone; float beside, moved, pixels, use, before[3], now[3], shown[3]; std::uint32_t held; };
++inline double Seconds() { static LARGE_INTEGER f{}; LARGE_INTEGER t; if (f.QuadPart == 0) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return static_cast<double>(t.QuadPart) / static_cast<double>(f.QuadPart); }
++struct Packer { // Windows' own, "Xpress with Huffman"
++    using Make = BOOL (WINAPI*)(DWORD, void*, void**); using Do = BOOL (WINAPI*)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*);
++    void* handle = nullptr; Do act = nullptr;
++    explicit Packer(bool out) {
++        const auto library = LoadLibraryExA("cabinet.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++        if (library == nullptr) return;
++        const auto make = reinterpret_cast<Make>(reinterpret_cast<void*>(GetProcAddress(library, out ? "CreateDecompressor" : "CreateCompressor")));
++        act = reinterpret_cast<Do>(reinterpret_cast<void*>(GetProcAddress(library, out ? "Decompress" : "Compress")));
++        if (make == nullptr || act == nullptr || make(4, nullptr, &handle) == 0) handle = nullptr;
++    }
++    bool Run(const std::vector<std::uint8_t>& from, std::vector<std::uint8_t>& to, std::size_t room) const {
++        SIZE_T size = 0;
++        to.resize(room);
++        if (handle == nullptr || act(handle, from.data(), from.size(), to.data(), to.size(), &size) == 0) return false;
++        to.resize(size);
++        return true;
++    }
++};
++constexpr char MARK[8] = {'M', 'O', 'V', 'E', 'S', '0', '0', '1'};
++struct Block { std::uint32_t size, packed; }; // packed == size: as it is
++constexpr float FINE = 4096;
++struct Before { std::vector<std::int32_t> last, change; };
++// The bones of one part: whole numbers, the change of their change, the first bytes of all, then the second ones ...
++inline void Fold(const float* bones, std::uint32_t n, Before& b, std::vector<std::uint8_t>& to) {
++    const std::size_t count = static_cast<std::size_t>(n) * 12, at = to.size();
++    if (b.last.size() != count) { b.last.assign(count, 0); b.change.assign(count, 0); }
++    to.resize(at + count * 4);
++    for (std::size_t i = 0; i < count; ++i) {
++        const float x = bones[i / 12 * 16 + i % 12 / 3 * 4 + i % 3]; // the fourth column is always 0 0 0 1
++        const auto v = static_cast<std::int32_t>(std::lrint(std::clamp(std::isfinite(x) ? x : 0.0f, -100000.0f, 100000.0f) * FINE));
++        const auto change = v - b.last[i], more = change - b.change[i];
++        b.last[i] = v; b.change[i] = change;
++        const auto z = static_cast<std::uint32_t>(more) << 1 ^ static_cast<std::uint32_t>(more >> 31);
++        for (int k = 0; k < 4; ++k) to[at + count * k + i] = static_cast<std::uint8_t>(z >> 8 * k);
++    }
++}
++inline void Unfold(const std::uint8_t* from, std::uint32_t n, Before& b, float* bones) {
++    const std::size_t count = static_cast<std::size_t>(n) * 12;
++    if (b.last.size() != count) { b.last.assign(count, 0); b.change.assign(count, 0); }
++    for (std::size_t i = 0; i < count; ++i) {
++        std::uint32_t z = 0;
++        for (int k = 0; k < 4; ++k) z |= static_cast<std::uint32_t>(from[count * k + i]) << 8 * k;
++        b.change[i] += static_cast<std::int32_t>(z >> 1 ^ (0u - (z & 1)));
++        b.last[i] += b.change[i];
++        bones[i / 12 * 16 + i % 12 / 3 * 4 + i % 3] = static_cast<float>(b.last[i]) / FINE;
++    }
++    for (std::uint32_t k = 0; k < n; ++k) for (int r = 0; r < 4; ++r) bones[k * 16 + r * 4 + 3] = r == 3 ? 1.0f : 0.0f;
++}
++class Writer {
++public:
++    static constexpr std::size_t ROOM = 8u << 20, MOST = 4ull << 30; // of the buffer, of a file
++    std::atomic<std::uint32_t> lost{0};
++    std::atomic<std::uint64_t> written{0}, spent{0};
++    std::string name;
++    double start = 0;
++    static Writer* Get() { static auto* one = [] { auto* w = new Writer; return w->Open() ? w : nullptr; }(); return one; }
++    // Room for one record, to be filled before Done; nothing when the buffer is full. Several threads of the renderer may have something to say.
++    std::uint8_t* Take(Kind kind, std::uint32_t step, std::size_t bytes) {
++        AcquireSRWLockExclusive(&lock);
++        bytes = (bytes + sizeof(Head) + 15) & ~std::size_t{15};
++        auto& b = fill[side];
++        if (used + bytes > b.size()) { lost.fetch_add(1, std::memory_order_relaxed); ReleaseSRWLockExclusive(&lock); return nullptr; }
++        const Head h{static_cast<std::uint32_t>(bytes), kind, step, static_cast<float>(Seconds() - start)};
++        std::memcpy(&b[used], &h, sizeof(h));
++        auto* at = &b[used + sizeof(h)];
++        used += bytes;
++        return at;
++    }
++    void Done() { ReleaseSRWLockExclusive(&lock); }
++private:
++    SRWLOCK lock = SRWLOCK_INIT;
++    std::vector<std::uint8_t> fill[2];
++    int side = 0;
++    std::size_t used = 0;
++    std::FILE* file = nullptr;
++    bool Open() {
++        const char* log = std::getenv("KYTY_SLOW_LOG"); const char* off = std::getenv("ANYPS5_LOG_MOVES");
++        if (log == nullptr || *log == 0 || (off != nullptr && *off == '0')) return false;
++        char when[32]{};
++        const auto clock = std::time(nullptr);
++        std::strftime(when, sizeof(when), "%m%d-%H%M%S", std::localtime(&clock));
++        std::filesystem::path path(reinterpret_cast<const char8_t*>(log));
++        path.replace_extension();
++        path += std::string("_moves_") + when + ".bin";
++        file = _wfopen(path.c_str(), L"wb");
++        if (file == nullptr) return false;
++        name = path.filename().string();
++        std::fwrite(MARK, 1, sizeof(MARK), file);
++        for (auto& b : fill) b.resize(ROOM); // written to once here, so that the game meets no new page
++        start = Seconds();
++        const auto thread = CreateThread(nullptr, 0, [](void* me) -> DWORD { static_cast<Writer*>(me)->Write(); return 0; }, this, 0, nullptr);
++        if (thread == nullptr) return false;
++        SetThreadPriority(thread, THREAD_PRIORITY_LOWEST);
++        SetThreadDescription(thread, L"moveLog");
++        CloseHandle(thread);
++        return true;
++    }
++    void Write() {
++        const Packer packer(false);
++        std::vector<std::uint8_t> flat, packed;
++        for (;; Sleep(1000)) {
++            AcquireSRWLockExclusive(&lock);
++            const auto& b = fill[side];
++            const auto n = std::exchange(used, 0);
++            side ^= 1;
++            ReleaseSRWLockExclusive(&lock);
++            if (n == 0 || written.load(std::memory_order_relaxed) > MOST) continue;
++            const auto from = Seconds();
++            flat.clear();
++            std::map<std::uint32_t, Before> before; // each block stands for itself
++            for (std::size_t at = 0; at < n;) {
++                Head h; std::memcpy(&h, &b[at], sizeof(h));
++                const auto start = flat.size();
++                if (h.kind == PART) {
++                    Part p; std::memcpy(&p, &b[at + sizeof(h)], sizeof(p));
++                    flat.insert(flat.end(), &b[at], &b[at] + sizeof(h) + sizeof(p));
++                    Fold(reinterpret_cast<const float*>(&b[at + sizeof(h) + sizeof(p)]), p.bones, before[p.index], flat);
++                } else flat.insert(flat.end(), &b[at], &b[at] + h.bytes);
++                const auto size = static_cast<std::uint32_t>(flat.size() - start);
++                std::memcpy(&flat[start], &size, sizeof(size));
++                at += h.bytes;
++            }
++            const bool good = packer.Run(flat, packed, flat.size());
++            const auto& out = good ? packed : flat;
++            const Block block{static_cast<std::uint32_t>(flat.size()), static_cast<std::uint32_t>(out.size())};
++            std::fwrite(&block, sizeof(block), 1, file); std::fwrite(out.data(), 1, out.size(), file); std::fflush(file); // whatever happens to the game, this is there
++            written.fetch_add(sizeof(block) + out.size(), std::memory_order_relaxed);
++            spent.fetch_add(static_cast<std::uint64_t>((Seconds() - from) * 1e6), std::memory_order_relaxed);
++        }
++    }
++};
++// For the test: gives every record back, the bones of a part as 4x4 matrices.
++template <class F> bool Read(const char* path, F&& give) {
++    auto* f = std::fopen(path, "rb");
++    if (f == nullptr) return false;
++    char mark[8]{}; Block block; const Packer packer(true);
++    if (std::fread(mark, 1, 8, f) != 8 || std::memcmp(mark, MARK, 8) != 0) { std::fclose(f); return false; }
++    std::vector<std::uint8_t> packed, flat; std::vector<float> bones;
++    while (std::fread(&block, sizeof(block), 1, f) == 1) {
++        packed.resize(block.packed);
++        if (std::fread(packed.data(), 1, packed.size(), f) != packed.size()) break; // the last one, cut off
++        if (block.packed == block.size) flat = packed; else if (!packer.Run(packed, flat, block.size)) { std::fclose(f); return false; }
++        std::map<std::uint32_t, Before> before;
++        for (std::size_t at = 0; at + sizeof(Head) <= flat.size();) {
++            Head h; std::memcpy(&h, &flat[at], sizeof(h));
++            if (h.bytes < sizeof(h) || at + h.bytes > flat.size()) break;
++            const auto* body = &flat[at + sizeof(h)];
++            if (h.kind == PART) { Part p; std::memcpy(&p, body, sizeof(p)); bones.resize(static_cast<std::size_t>(p.bones) * 16); Unfold(body + sizeof(p), p.bones, before[p.index], bones.data()); give(h, body, bones.data()); }
++            else give(h, body, static_cast<const float*>(nullptr));
++            at += h.bytes;
++        }
++    }
++    std::fclose(f);
++    return true;
++}
++}
+diff --git a/core/libs/prx/libc/src/ExtraPicture.cpp b/core/libs/prx/libc/src/ExtraPicture.cpp
+index 478b9f16161a4993bea31a6c2e325b44ac5590d0..705a0072f2ff266e30dc02a65bc78d2c256923ef 100644
+--- a/core/libs/prx/libc/src/ExtraPicture.cpp
++++ b/core/libs/prx/libc/src/ExtraPicture.cpp
+@@ -1,7 +1,11 @@
+-// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch.
++// Changed on 2026-12-26: Source/anykyty-patches/0029-idle-fix-flicker-log-audio-devices.patch,
++// 0030-predicted-poses-from-animations-movement-log.patch (2026-12-26).
+ #if defined(_WIN32)
++#include "prx/libc/include/AnimationClips.hpp"
+ #include "prx/libc/include/ExtraPicture.hpp"
+ #include "prx/libc/include/GameProgram.hpp"
++#include "prx/libc/include/General.hpp"
++#include "prx/libc/include/MoveLog.hpp"
+ #include "prx/libc/include/StepPace.hpp"
+ #include "prx/libc/include/general/LogMacros.hpp"
+ #include "prx/libc/include/general/VabiMacros.hpp"
+@@ -488,10 +492,20 @@ bool othersNow = false; // this extra picture shows everything ahead
+ // copied. Whoever turns back, stops or starts is not where its speed says: how far off the last extra picture was tells how much of the
+ // speed to use now. ANYPS5_EXTRA_OTHERS=0: only Astro and the camera are ahead.
+ bool Others() { static const bool on = Setting("ANYPS5_EXTRA_OTHERS"); return on; }
++// Of a body that goes on well as a whole, single limbs turn back all the same: each bone goes on only as far as its own last two steps agree.
++// ANYPS5_EXTRA_BONES=0: all bones of an object by the same share
++bool EachBone() { static const bool on = Setting("ANYPS5_EXTRA_BONES"); return on; }
++// What shoots into the picture stops as suddenly (the numbers of a countdown, 50 m/s): it waits for the next step instead of flying on. That is
++// a part that moves by more than a tenth of its distance from the camera in one step, seen from the object and from the camera as well as in the
++// level, so that nothing Astro rides on or flies along with counts. ANYPS5_EXTRA_SHOT=0: it flies on
++constexpr float SHOT = 0.1f;
++bool ShotWaits() { static const bool on = Setting("ANYPS5_EXTRA_SHOT"); return on; }
+ struct Track {
+     std::uint8_t* model;
+     Matrix* next;                  // the bones in the world at the moment of the extra picture
+-    std::uint32_t bones, room;
++    std::uint32_t bones, room;     // behind the room for the bones there is their last step, and how much of it each keeps
++    Matrix* Went() const { return next + room; }
++    float* Kept() const { return reinterpret_cast<float*>(next + 2 * static_cast<std::size_t>(room)); }
+     std::uint32_t step, drawn;     // the last step that has changed it, the last one with an extra picture that showed "next"
+     std::uint8_t what;             // has changed: 1 place, 2 skin
+     float use, useShown;           // how much of the speed; in the last extra picture
+@@ -549,35 +563,49 @@ void PrepareTracks() { // before each step's copy
+ // For the log: what flickers. An extra picture that shows something clearly beside where both steps around it have it (by more than 2% of its
+ // distance from the camera) jumps away and back. Looked at are the bones of all that moves and the surface as the card has got it: of Astro and
+ // what is close to him in every picture, of the others in every eighth. ANYPS5_FLICKER_LOG=0: not looked at
++// While a playthrough is logged much more counts: every bone for itself, against the straight way between the two steps, from ten pixels at 4K on;
++// each of these moments goes to the movement log with the bone, what Astro was doing and the three places. ANYPS5_FLICKER_STRICT=0: as without
+ void LookAtSurface(std::uint8_t* pose, const Track& t, bool still);
+ struct Flicker {
+     static constexpr float MORE = 1.5f, SEEN = 0.02f;
+-    struct One { std::uint8_t* model; const char* what; std::uint32_t times; float off, moved, place[3]; };
++    struct One { std::uint8_t* model; const char* what; std::uint32_t times; float off, moved, place[3]; int bone; };
+     std::array<One, 24> found{};
+     std::atomic<std::uint32_t> count{0};
+     SRWLOCK lock = SRWLOCK_INIT;
+     std::uint32_t all = 0;
+     double lists[2]{};              // what the last normal and the extra picture after it have to draw
+     static bool On() { static const bool on = Setting("ANYPS5_FLICKER_LOG"); return on; }
++    static bool Strict() { static const bool on = On() && Setting("ANYPS5_FLICKER_STRICT") && MoveLog::Writer::Get() != nullptr; return on; }
++    static constexpr float PIXEL = 1 / 2090.0f; // at 4K, of the distance
++    static float Away(const float* place) { float d = 0; for (int i = 0; i < 3; ++i) d += (place[i] - cameraNow.p[i]) * (place[i] - cameraNow.p[i]); return std::max(std::sqrt(d), 0.2f); }
++    // How far c is from the straight way between a and b.
++    static float Beside(__m128 a, __m128 b, __m128 c) {
++        const auto way = _mm_sub_ps(b, a), at = _mm_sub_ps(c, a);
++        const auto length = _mm_max_ss(_mm_dp_ps(way, way, 0x71), _mm_set_ss(1e-14f));
++        const auto part = _mm_min_ss(_mm_max_ss(_mm_div_ss(_mm_dp_ps(at, way, 0x71), length), _mm_setzero_ps()), _mm_set_ss(1));
++        const auto off = _mm_sub_ps(at, _mm_mul_ps(way, _mm_shuffle_ps(part, part, 0)));
++        return _mm_cvtss_f32(_mm_dp_ps(off, off, 0x71)); // squared
++    }
++    void Tell(const Track& t, const char* what, int bone, float off, __m128 before, __m128 now, __m128 shown);
+     static float Least(const Matrix& place) { // beside by less is not seen
+         float d = 0;
+         for (int i = 0; i < 3; ++i) d += (place.m[3][i] - cameraNow.p[i]) * (place.m[3][i] - cameraNow.p[i]);
+         return std::max(SEEN * std::sqrt(d), 0.01f);
+     }
+-    void Note(std::uint8_t* model, const char* what, float off, float moved, const float* place) {
++    void Note(std::uint8_t* model, const char* what, float off, float moved, const float* place, int bone = -1) {
+         if (cameraSteps < 2) return; // a cut
+         count.fetch_add(1, std::memory_order_relaxed);
+         AcquireSRWLockExclusive(&lock);
+         for (auto& o : found) if (o.what == nullptr || (o.model == model && o.what == what)) {
+             o.model = model; o.what = what; ++o.times;
+-            if (off > o.off) { o.off = off; o.moved = moved; if (place != nullptr) std::memcpy(o.place, place, sizeof(o.place)); }
++            if (off > o.off) { o.off = off; o.moved = moved; o.bone = bone; if (place != nullptr) std::memcpy(o.place, place, sizeof(o.place)); }
+             break;
+         }
+         ReleaseSRWLockExclusive(&lock);
+     }
+     void Lists(std::uint8_t* engine, bool extra); // after each copy
+     void Say() { // every five seconds
+-        if (static std::uint32_t steps = 0; ++steps % 300 != 0 || count.load(std::memory_order_relaxed) == 0) return;
++        if (stepNumber % 300 != 0 || count.load(std::memory_order_relaxed) == 0) return;
+         const auto now = count.exchange(0);
+         all += now;
+         static std::uint32_t whole = 0;
+@@ -585,10 +613,10 @@ struct Flicker {
+         AcquireSRWLockExclusive(&lock);
+         for (const auto& o : found) if (o.what != nullptr) {
+             const char* name = o.model != nullptr ? At<const char*>(o.model, 0x10) : nullptr;
+-            APS5_LOG_OUT("flicker: %s %s in %u extra pictures, at most %.3f beside, moved %.3f, at %.2f %.2f %.2f", name != nullptr ? name : "the picture", o.what, o.times, o.off, o.moved, o.place[0], o.place[1], o.place[2]);
++            if (!Strict()) APS5_LOG_OUT("flicker: %s %s in %u extra pictures, at most %.3f beside, moved %.3f, at %.2f %.2f %.2f", name != nullptr ? name : "the picture", o.what, o.times, o.off, o.moved, o.place[0], o.place[1], o.place[2]);
+             char line[200];
+-            std::snprintf(line, sizeof(line), " %s %s %ux by %.3f (moved %.3f) at %.1f %.1f %.1f;", name != nullptr ? name : "the picture", o.what, o.times, o.off, o.moved, o.place[0], o.place[1], o.place[2]);
+-            text += line;
++            std::snprintf(line, sizeof(line), " %s %s %ux by %.3f (moved %.3f%s) at %.1f %.1f %.1f;", name != nullptr ? name : "the picture", o.what, o.times, o.off, o.moved, o.bone >= 0 ? (", bone " + std::to_string(o.bone)).c_str() : "", o.place[0], o.place[1], o.place[2]);
++            if (text.size() < 3500) text += line;
+         }
+         found = {};
+         ReleaseSRWLockExclusive(&lock);
+@@ -605,7 +633,7 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     auto* before = reinterpret_cast<Matrix*>(bonesOf(pose, 0x10));
+     const bool known = t->model == model && t->bones == n && t->step == stepNumber - 1 && !fresh;
+     if (n > t->room) {
+-        const auto bytes = (n * sizeof(Matrix) + 63) & ~std::size_t{63};
++        const auto bytes = (n * (2 * sizeof(Matrix) + sizeof(float)) + 63) & ~std::size_t{63};
+         const auto at = trackUsed.fetch_add(bytes);
+         if (at + bytes > TRACK_ROOM) { t->model = nullptr; return; }
+         t->next = reinterpret_cast<Matrix*>(trackRoom + at);
+@@ -634,26 +662,57 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     auto speed = _mm_setzero_ps(), change = _mm_setzero_ps(), turnMost = _mm_setzero_ps();
+     auto besideMost = _mm_setzero_ps(), movedMost = _mm_setzero_ps();
+     const auto positive = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
++    const bool strict = shown && Flicker::Strict() && (At<std::uint16_t>(model, 0x2e) == 0 || At<void*>(pose, 0x20) == nullptr); // the others: LookAtSurface
++    float worst = 0; int worstBone = -1; auto worstBefore = _mm_setzero_ps();
+     const bool wasPlace = known && (lastWhat & 1) != 0;
+     const auto back = _mm_set1_ps(part > 0 ? 1 / part : 0);
++    const bool each = n > 1 && EachBone();
++    const auto lever = _mm_set1_ps(0.25f); // what a turn moves at this distance
++    const auto placeWent = _mm_sub_ps(_mm_loadu_ps(t->place.m[3]), _mm_loadu_ps(placeBefore.m[3]));
++    const auto cameraWent = _mm_setr_ps(cameraNow.p[0] - cameraBefore.p[0], cameraNow.p[1] - cameraBefore.p[1], cameraNow.p[2] - cameraBefore.p[2], 0);
++    const bool shots = each && ShotWaits();
++    float least = 1;
+     for (std::uint32_t i = 0; i < n; ++i) {
++        auto isOf = _mm_setzero_ps(), wasOf = _mm_setzero_ps(), both = _mm_setzero_ps();
+         for (int r = 0; r < 4; ++r) {
+             const auto a = _mm_loadu_ps(now[i].m[r]), b = _mm_loadu_ps(before[i].m[r]), c = _mm_loadu_ps(t->next[i].m[r]);
+             const auto d = _mm_sub_ps(a, b);
+             const auto e = _mm_sub_ps(d, _mm_mul_ps(_mm_sub_ps(c, b), back)); // against the speed one step ago
++            if (each) {
++                const auto old = _mm_loadu_ps(t->Went()[i].m[r]);
++                _mm_storeu_ps(t->Went()[i].m[r], d);
++                const auto x = r < 3 ? _mm_mul_ps(d, lever) : d, y = r < 3 ? _mm_mul_ps(old, lever) : old;
++                isOf = _mm_add_ps(isOf, _mm_mul_ps(x, x)); wasOf = _mm_add_ps(wasOf, _mm_mul_ps(y, y)); both = _mm_add_ps(both, _mm_mul_ps(x, y));
++            }
+             speed = _mm_add_ps(speed, _mm_mul_ps(d, d));
+             change = _mm_add_ps(change, _mm_mul_ps(e, e));
+             if (r < 3) turnMost = _mm_max_ps(turnMost, _mm_and_ps(d, positive));
+             else {
+-                besideMost = _mm_max_ps(besideMost, _mm_and_ps(_mm_sub_ps(c, _mm_mul_ps(_mm_add_ps(a, b), half)), positive)); movedMost = _mm_max_ps(movedMost, _mm_and_ps(d, positive)); }
++                besideMost = _mm_max_ps(besideMost, _mm_and_ps(_mm_sub_ps(c, _mm_mul_ps(_mm_add_ps(a, b), half)), positive)); movedMost = _mm_max_ps(movedMost, _mm_and_ps(d, positive));
++                if (strict) if (const auto x = Flicker::Beside(b, a, c); x > worst) { worst = x; worstBone = static_cast<int>(i); worstBefore = b; }
++            }
+             if (shown) _mm_storeu_ps(before[i].m[r], c);
+             _mm_storeu_ps(t->next[i].m[r], _mm_add_ps(a, _mm_mul_ps(d, ahead4)));
+         }
++        if (each) {
++            const auto one = _mm_set1_ps(1);
++            const auto same = _mm_div_ss(_mm_dp_ps(both, one, 0x71), _mm_add_ss(_mm_max_ss(_mm_dp_ps(isOf, one, 0x71), _mm_dp_ps(wasOf, one, 0x71)), _mm_set_ss(1e-12f)));
++            auto keeps = _mm_cvtss_f32(_mm_min_ss(_mm_max_ss(same, _mm_setzero_ps()), one));
++            const auto went = _mm_loadu_ps(t->Went()[i].m[3]);
++            if (shots && _mm_cvtss_f32(_mm_dp_ps(went, went, 0x71)) > 0.15f * 0.15f) { // 9 m/s
++                const auto own = _mm_sub_ps(went, placeWent), seen = _mm_sub_ps(went, cameraWent);
++                const auto least2 = std::min({_mm_cvtss_f32(_mm_dp_ps(went, went, 0x71)), _mm_cvtss_f32(_mm_dp_ps(own, own, 0x71)), _mm_cvtss_f32(_mm_dp_ps(seen, seen, 0x71))});
++                keeps *= std::clamp(2 - std::sqrt(least2) / (SHOT * Flicker::Away(now[i].m[3])), 0.0f, 1.0f);
++            }
++            t->Kept()[i] = keeps;
++            least = std::min(least, keeps);
++        }
+     }
+     alignas(16) float s[4], c[4], w[4];
+     _mm_store_ps(s, speed); _mm_store_ps(c, change); _mm_store_ps(w, turnMost);
+     const auto moved2 = s[0] + s[1] + s[2] + s[3], changed2 = c[0] + c[1] + c[2] + c[3];
+-    if (shown && Flicker::On()) {
++    if (strict && worstBone >= 0) flicker.Tell(*t, "stood beside its way", worstBone, worst, worstBefore, _mm_loadu_ps(now[worstBone].m[3]), _mm_loadu_ps(before[worstBone].m[3]));
++    if (shown && Flicker::On() && !Flicker::Strict()) {
+         alignas(16) float b[4], m[4];
+         _mm_store_ps(b, besideMost); _mm_store_ps(m, movedMost);
+         auto off = std::max({b[0], b[1], b[2]}), held = 0.5f * std::max({m[0], m[1], m[2]});
+@@ -669,11 +728,12 @@ void Ahead(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     t->use = std::clamp((0.9f - off) / 0.4f, 0.0f, 1.0f);
+     if (t->use <= 0) return;
+     const auto mix = _mm_set1_ps(t->use);
++    if (each) for (std::uint32_t i = 0; i < n; ++i) t->Kept()[i] = std::min(t->Kept()[i], t->use);
+     const auto turned = std::max({w[0], w[1], w[2]});
+     const bool rigid = At<std::uint16_t>(model, 0x2e) == 0 || At<void*>(pose, 0x20) == nullptr;
+-    if (t->use < 1 || (rigid && turned > 0.05f)) for (std::uint32_t i = 0; i < n; ++i) for (int r = 0; r < 4; ++r) {
++    if (t->use < 1 || (each && least < 1) || (rigid && turned > 0.05f)) for (std::uint32_t i = 0; i < n; ++i) for (int r = 0; r < 4; ++r) {
+         const auto a = _mm_loadu_ps(now[i].m[r]);
+-        auto x = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(t->next[i].m[r]), a), mix));
++        auto x = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(t->next[i].m[r]), a), each ? _mm_set1_ps(t->Kept()[i]) : mix));
+         if (rigid && r < 3) { // the axes keep their length; where several bones pull at one skin they must not, or it would tear
+             const auto old = _mm_dp_ps(a, a, 0x7f), is = _mm_dp_ps(x, x, 0x7f);
+             if (_mm_cvtss_f32(is) > 1e-12f) x = _mm_mul_ps(x, _mm_sqrt_ps(_mm_div_ps(old, is)));
+@@ -702,19 +762,49 @@ void NormalTaken(std::uint8_t* pose, std::uint64_t what, bool fresh) {
+     Ahead(pose, what, fresh);
+     if (card != nullptr && !fresh && At<void*>(pose, 0x38) != nullptr) At<void*>(pose, 0x38) = card;
+ }
+-// Astro's animations. His next pose comes from his own last half minute: animations repeat, so the moments when he stood and moved most like now
+-// tell how it goes on. Mixed with his present movement, by which of the two was right just before. Only his bones as the animation gives them
+-// (+0x18, as seen from his place) are used, so where he is and where he looks does not matter. Where he goes in the next step counts as well: that
+-// is known already, and tells a jump from standing still. ANYPS5_EXTRA_LIMBS=0: his bones do not move ahead
++Matrix Times(const Matrix& a, const Matrix& b);
++Matrix Undo(const Matrix& a);
++// Astro's animations. His next pose comes from the game's own animation files and from his own last half minute: the moments when he stood and
++// moved most like now tell how it goes on. Mixed with his present movement, for each bone by which of the two was right just before. Only his bones
++// as the animation gives them (+0x18, as seen from his place) are used, so where he is and where he looks does not matter. Where he goes in the next
++// step counts as well: that is known already, and tells a jump from standing still. ANYPS5_EXTRA_LIMBS=0: his bones do not move ahead
++// ANYPS5_EXTRA_CLIPS=0: only what he has done before, not the files. ANYPS5_EXTRA_BRAKE=0: the same share of speed for all bones and no limit
+ struct Limbs {
+     static constexpr std::uint32_t KEEP = 2048, POINTS = 24, WAY = POINTS * 6, VALUES = WAY + 8;
+-    struct Part { std::uint8_t *pose, *model; std::uint32_t bones, first; Matrix* steps; bool seen; std::vector<Matrix> next{}; std::uint32_t nextOf = 0; };
++    struct Trust { float memory[4][4], speed[4][4], offMemory, offSpeed, share; std::uint32_t of; };
++    struct Held { int bone = -1, times = 0; }; // a bone of what he wears that follows one of his own
++    struct Part { std::uint8_t *pose, *model; std::uint32_t bones, first; Matrix* steps; bool seen; std::vector<Matrix> next{}; std::uint32_t nextOf = 0; std::vector<Trust> trust{}; std::vector<Held> held{}; std::uint32_t heldOf = 0; };
+     std::vector<Part> parts;
+     float* seen = nullptr;            // of each step: places of some bones, their speeds, his way in the next step, how that way has changed
+     Matrix place{};                   // his, now
+     std::uint32_t steps = 0;          // so many are known since the last new body
+     struct Like { std::uint32_t step; float weight; };
+     std::array<Like, 3> like{};
++    struct Best { float weight = 0; const Matrix *now = nullptr, *next = nullptr; };
++    std::array<Best, 3> best{};       // the same for his body, with the animation files
++    std::array<std::array<std::array<Matrix, 64>, 2>, 3> frames; // what these say
++    static bool Brake() { static const bool on = Setting("ANYPS5_EXTRA_BRAKE"); return on; }
++    // All that he can do, read once beside the game; nothing waits for it. Only for the body that the table below is for.
++    static constexpr int BODY = 59;
++    static AnimationClips::Library& Clips() { static auto& clips = *new AnimationClips::Library; return clips; }
++    static void ReadClips() {
++        static bool begun = false;
++        if (std::exchange(begun, true) || !Setting("ANYPS5_EXTRA_CLIPS")) return;
++        CloseHandle(CreateThread(nullptr, 0, [](void*) -> DWORD {
++            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++            auto& c = Clips();
++            // the joint of the animations for each bone of the model; -1: moved by no animation
++            static constexpr signed char joints[BODY] = {0, 1, 2, -1, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11, -1, 12, 13, 14, -1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54};
++            c.joint.assign(joints, joints + BODY);
++            c.helpers.assign(BODY, {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}});
++            c.speed = SPEED;
++            for (std::uint32_t i = 0; i < POINTS; ++i) if (const auto b = static_cast<int>(i * BODY / POINTS); b > 1 && joints[b] >= 0 && b < 54 && (b < 20 || b > 23)) c.spots.push_back(b); // his ears swing by themselves
++            const auto from = GetTickCount64();
++            const bool all = c.Load(ResolveDiskPath_nid_no_patch("/app0/data/prein/characters/anim"), "pri_hero");
++            APS5_LOG_OUT("Astro's animations: %zu clips with %d frames %s in %llu ms", c.clips.size(), c.frames, all ? "read" : "not usable,", static_cast<unsigned long long>(GetTickCount64() - from));
++            return 0;
++        }, nullptr, 0, nullptr));
++    }
+     float memory = 0, kept = 0;       // the share of the memory, how much of the speed stays
+     float offMemory = 1e-3f, offSpeed = 1e-3f;
+     alignas(32) float saidMemory[POINTS * 3 + 8]{}, saidSpeed[POINTS * 3 + 8]{};
+@@ -723,6 +813,8 @@ struct Limbs {
+     float* Seen(std::uint32_t step) { return seen + static_cast<std::size_t>(step % KEEP) * VALUES; }
+     static constexpr float SPEED = 4;
+     static Matrix* At0(const Part& p, std::uint32_t step) { return p.steps + static_cast<std::size_t>(step % KEEP) * p.bones; }
++    std::array<int, 3> foundLast{-1, -1, -1};
++    int skip = -1; // for the test: a clip that is not known
+     static float Squares(const float* a, const float* b, int n) {
+         auto sum = _mm_setzero_ps();
+         for (int i = 0; i < n; i += 4) { const auto d = _mm_sub_ps(_mm_load_ps(a + i), _mm_load_ps(b + i)); sum = _mm_add_ps(sum, _mm_mul_ps(d, d)); }
+@@ -752,6 +844,7 @@ struct Limbs {
+         if (!parts.empty() && (parts[0].pose != astro[0].pose || parts[0].model != astro[0].model)) Forget();
+         if (seen == nullptr) seen = static_cast<float*>(VirtualAlloc(nullptr, sizeof(float) * VALUES * KEEP, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+         if (seen == nullptr) return;
++        ReadClips();
+         const auto now = steps++;
+         for (auto& p : parts) p.seen = false;
+         for (const auto& o : astro) {
+@@ -796,7 +889,7 @@ struct Limbs {
+     }
+     // Before an extra picture: how it goes on, if he goes this way in the next step.
+     void Forecast(const float (&way)[3]) {
+-        said = false; memory = 0; kept = 0; like = {};
++        said = false; memory = 0; kept = 0; like = {}; best = {};
+         if (!On() || steps < 4 || parts.empty()) return;
+         const auto now = steps - 1;
+         auto* is = Seen(now);
+@@ -817,11 +910,41 @@ struct Limbs {
+         }
+         float sum = 0;
+         for (int i = 0; i < 3; ++i) { like[i].weight = gap[i] < 1e29f ? 1 / (gap[i] + 1e-9f) : 0; sum += like[i].weight; }
+-        if (sum <= 0) return;
+-        for (auto& l : like) l.weight /= sum;
++        for (auto& l : like) l.weight = sum > 0 ? l.weight / sum : 0;
++        const auto& body = parts[0];
++        for (int i = 0; i < 3; ++i) if (like[i].weight > 0 && like[i].step >= body.first) best[i] = {like[i].weight, At0(body, like[i].step), At0(body, like[i].step + 1)};
++        if (auto& clips = Clips(); body.bones == BODY && now > body.first && clips.ready.load(std::memory_order_acquire)) {
++            alignas(16) float looks[AnimationClips::Library::LOOKS];
++            const int n = static_cast<int>(clips.spots.size());
++            const auto *here = At0(body, now), *there = At0(body, now - 1);
++            for (int i = 0; i < n; ++i) for (int k = 0; k < 3; ++k) { const auto b = clips.spots[i]; looks[i * 3 + k] = here[b].m[3][k]; looks[(n + i) * 3 + k] = SPEED * (here[b].m[3][k] - there[b].m[3][k]); }
++            std::array<AnimationClips::Library::Near, 3> alike;
++            for (auto& x : alike) x.gap = gap[2]; // what is further than his own third moment is not taken
++            clips.Find(looks, alike, foundLast, skip);
++            struct Both { float gap; int frame; std::uint32_t step; };
++            std::array<Both, 6> both;
++            for (int i = 0; i < 3; ++i) { both[i] = {gap[i], -1, like[i].step}; both[i + 3] = {alike[i].frame >= 0 ? alike[i].gap : 1e30f, alike[i].frame, 0}; }
++            std::stable_sort(both.begin(), both.end(), [](const Both& a, const Both& b) { return a.gap < b.gap; });
++            best = {};
++            sum = 0;
++            for (int i = 0; i < 3 && both[i].gap < 1e29f; ++i) {
++                const auto share = (both[0].gap + 1e-6f) / (both[i].gap + 1e-6f);
++                best[i].weight = share * share;
++                if (both[i].frame < 0) { best[i].now = At0(body, both[i].step); best[i].next = At0(body, both[i].step + 1); }
++                else {
++                    clips.Bones(both[i].frame, reinterpret_cast<AnimationClips::Matrix*>(frames[i][0].data()));
++                    clips.Bones(clips.Next(both[i].frame), reinterpret_cast<AnimationClips::Matrix*>(frames[i][1].data()));
++                    best[i].now = frames[i][0].data(); best[i].next = frames[i][1].data();
++                }
++                sum += best[i].weight;
++            }
++            for (auto& x : best) x.weight = sum > 0 ? x.weight / sum : 0;
++        }
++        if (best[0].weight <= 0) return;
+         for (std::uint32_t i = 0; i < POINTS * 3; ++i) {
++            const auto bone = i / 3 * body.bones / POINTS, k = i % 3;
+             saidMemory[i] = 0;
+-            for (const auto& l : like) if (l.weight > 0) saidMemory[i] += l.weight * (Seen(l.step + 1)[i] - Seen(l.step)[i]);
++            for (const auto& x : best) if (x.weight > 0) saidMemory[i] += x.weight * (x.next[bone].m[3][k] - x.now[bone].m[3][k]);
+             saidSpeed[i] = kept * moved[i];
+         }
+         said = true;
+@@ -832,27 +955,151 @@ struct Limbs {
+         if (!On() || !said) return nullptr;
+         const auto p = std::find_if(parts.begin(), parts.end(), [&](const Part& q) { return q.pose == pose; });
+         if (p == parts.end() || steps < p->first + 3 || At<std::uint8_t*>(pose, 0) != p->model) return nullptr;
+-        const auto *is = At0(*p, steps - 1), *was = At0(*p, steps - 2);
++        const auto *is = At0(*p, steps - 1), *was = At0(*p, steps - 2), *old = At0(*p, steps - 3);
+         auto& next = p->next;
+         next.assign(is, is + p->bones);
+-        p->nextOf = steps;
++        std::array<Best, 3> from{};
++        const bool body = p == parts.begin();
++        if (body) from = best; else for (int i = 0; i < 3; ++i) if (like[i].weight > 0 && like[i].step >= p->first) from[i] = {like[i].weight, At0(*p, like[i].step), At0(*p, like[i].step + 1)};
+         float known = 0;
+-        for (const auto& l : like) if (l.step >= p->first) known += l.weight;
++        for (const auto& x : from) known += x.weight;
+         const auto mine = known > 0.999f ? memory : 0.0f;
+-        const auto add = [&](const Matrix* to, const Matrix* from, float share) {
+-            const auto by = _mm_set1_ps(share * part);
+-            for (std::uint32_t i = 0; i < p->bones; ++i) for (int r = 0; r < 4; ++r) _mm_storeu_ps(next[i].m[r], _mm_add_ps(_mm_loadu_ps(next[i].m[r]), _mm_mul_ps(by, _mm_sub_ps(_mm_loadu_ps(to[i].m[r]), _mm_loadu_ps(from[i].m[r])))));
++        if (!Brake()) {
++            const auto add = [&](const Matrix* to, const Matrix* from, float share) {
++                const auto by = _mm_set1_ps(share * part);
++                for (std::uint32_t i = 0; i < p->bones; ++i) for (int r = 0; r < 4; ++r) _mm_storeu_ps(next[i].m[r], _mm_add_ps(_mm_loadu_ps(next[i].m[r]), _mm_mul_ps(by, _mm_sub_ps(_mm_loadu_ps(to[i].m[r]), _mm_loadu_ps(from[i].m[r])))));
++            };
++            if (mine > 0) for (const auto& x : from) if (x.weight > 0) add(x.next, x.now, mine * x.weight);
++            add(is, was, (1 - mine) * kept);
++            p->nextOf = steps;
++            return next.data();
++        }
++        // Each bone for itself: a limb that has just started or stopped must not be pushed on, and none goes further than it has gone in the last
++        // step. So an extra picture never shows a part of him further from where it was than it has really moved, whatever happens next.
++        if (p->trust.size() != p->bones) { p->trust.assign(p->bones, {}); for (auto& t : p->trust) t.offMemory = t.offSpeed = 1e-3f; }
++        const auto weigh = _mm_set1_ps(TURN * TURN);
++        const auto dot = [&](const __m128 (&a)[4], const __m128 (&b)[4]) { // places, and what a turn moves at this distance
++            auto s = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(a[0], b[0]), _mm_mul_ps(a[1], b[1])), _mm_mul_ps(a[2], b[2])), weigh);
++            s = _mm_add_ps(s, _mm_mul_ps(a[3], b[3]));
++            return _mm_cvtss_f32(_mm_dp_ps(s, _mm_set1_ps(1), 0x71));
+         };
+-        if (mine > 0) for (const auto& l : like) if (l.weight > 0) add(At0(*p, l.step + 1), At0(*p, l.step), mine * l.weight);
+-        add(is, was, (1 - mine) * kept);
++        for (std::uint32_t i = 0; i < p->bones; ++i) {
++            auto& t = p->trust[i];
++            __m128 speed[4], before[4], memo[4], d[4];
++            for (int r = 0; r < 4; ++r) {
++                const auto here = _mm_loadu_ps(is[i].m[r]), there = _mm_loadu_ps(was[i].m[r]);
++                speed[r] = _mm_sub_ps(here, there); before[r] = _mm_sub_ps(there, _mm_loadu_ps(old[i].m[r])); memo[r] = _mm_setzero_ps();
++                if (mine > 0) for (const auto& x : from) if (x.weight > 0) memo[r] = _mm_add_ps(memo[r], _mm_mul_ps(_mm_set1_ps(x.weight), _mm_sub_ps(_mm_loadu_ps(x.next[i].m[r]), _mm_loadu_ps(x.now[i].m[r]))));
++            }
++            const float now2 = dot(speed, speed), before2 = dot(before, before);
++            const auto keeps = std::min(kept, std::clamp(dot(speed, before) / (std::max(now2, before2) + 1e-12f), 0.0f, 1.0f));
++            if (t.of != steps) {
++                t.share = mine;
++                if (mine > 0) {
++                    __m128 a[4], b[4];
++                    for (int r = 0; r < 4; ++r) { a[r] = _mm_sub_ps(speed[r], _mm_loadu_ps(t.memory[r])); b[r] = _mm_sub_ps(speed[r], _mm_loadu_ps(t.speed[r])); }
++                    if (t.of + 1 == steps) {
++                        t.offMemory = 0.5f * t.offMemory + 0.5f * std::sqrt(dot(a, a)); t.offSpeed = 0.5f * t.offSpeed + 0.5f * std::sqrt(dot(b, b));
++                        t.share = t.offSpeed * t.offSpeed / (t.offSpeed * t.offSpeed + t.offMemory * t.offMemory + 1e-12f);
++                    } else t.offMemory = t.offSpeed = 1e-3f;
++                }
++                t.of = steps;
++            }
++            for (int r = 0; r < 4; ++r) {
++                const auto own = _mm_mul_ps(_mm_set1_ps(keeps), speed[r]);
++                _mm_storeu_ps(t.memory[r], memo[r]); _mm_storeu_ps(t.speed[r], own);
++                d[r] = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(t.share), memo[r]), _mm_mul_ps(_mm_set1_ps(1 - t.share), own));
++            }
++            const auto length = std::sqrt(dot(d, d)), most = MOST * std::sqrt(now2) + LEAST;
++            const auto fast = std::max(_mm_cvtss_f32(_mm_dp_ps(speed[3], speed[3], 0x71)), _mm_cvtss_f32(_mm_dp_ps(d[3], d[3], 0x71))) > ELSEWHERE * ELSEWHERE;
++            const auto by = _mm_set1_ps(fast && !(mine > 0 && t.offMemory < 0.1f) ? 0.0f : part * (length > most ? most / length : 1.0f));
++            for (int r = 0; r < 4; ++r) _mm_storeu_ps(next[i].m[r], _mm_add_ps(_mm_loadu_ps(is[i].m[r]), _mm_mul_ps(by, d[r])));
++        }
++        if (!body) Follow(*p);
++        p->nextOf = steps;
+         return next.data();
+     }
++    static constexpr float TURN = 0.25f, MOST = 2, LEAST = 0.003f, ELSEWHERE = 1.5f; // the last: 20 m/s against his body, only what flies off or is put somewhere else
++    // What he wears stays on him: a bone that has followed one of his exactly goes where that one goes.
++    std::array<Matrix, 64> went, goes; // his bones from the last step to now, from now to the extra picture
++    std::uint32_t wentOf = 0;
++    void Follow(Part& p) {
++        const auto& body = parts[0];
++        if (body.nextOf != steps || body.bones > went.size() || steps < body.first + 3) return;
++        const auto *now = At0(body, steps - 1), *was = At0(body, steps - 2);
++        if (wentOf != steps) { wentOf = steps; for (std::uint32_t b = 0; b < body.bones; ++b) went[b] = Times(Undo(was[b]), now[b]); }
++        for (std::uint32_t b = 0; b < body.bones; ++b) goes[b] = Times(Undo(now[b]), body.next[b]);
++        if (p.held.size() != p.bones) p.held.assign(p.bones, {});
++        const auto *is = At0(p, steps - 1), *before = At0(p, steps - 2);
++        const auto beside = [](const Matrix& a, const Matrix& b) { float most = 0; for (int r = 0; r < 4; ++r) for (int i = 0; i < 3; ++i) most = std::max(most, std::abs(a.m[r][i] - b.m[r][i]) * (r < 3 ? TURN : 1.0f)); return most; };
++        for (std::uint32_t i = 0; i < p.bones; ++i) {
++            auto& h = p.held[i];
++            if (p.heldOf != steps) {
++                if (h.bone >= 0 && beside(Times(before[i], went[h.bone]), is[i]) < 0.002f) ++h.times;
++                else {
++                    h = {};
++                    if (beside(before[i], is[i]) > 0.004f) { // only what moves can tell
++                        float least = 0.002f;
++                        for (std::uint32_t b = 0; b < body.bones; ++b) if (now[b].m[3][3] != 0) if (const auto o = beside(Times(before[i], went[b]), is[i]); o < least) { least = o; h.bone = static_cast<int>(b); }
++                    }
++                }
++            }
++            if (h.bone >= 0 && h.times >= 1) p.next[i] = Times(is[i], goes[h.bone]);
++        }
++        p.heldOf = steps;
++    }
+     // The same, once it has been calculated for this step.
+     const Matrix* Later(const std::uint8_t* pose) const {
+         for (const auto& p : parts) if (p.pose == pose) return p.nextOf == steps && !p.next.empty() ? p.next.data() : nullptr;
+         return nullptr;
+     }
++    // What he seems to be doing: the frame of the clips that looks most like him.
++    int Doing() const { return Clips().ready.load(std::memory_order_acquire) && !parts.empty() && parts[0].bones == BODY ? foundLast[0] : -1; }
+ } limbs;
++void Flicker::Tell(const Track& t, const char* what, int bone, float off, __m128 before, __m128 now, __m128 shown) {
++    alignas(16) float a[4], b[4], c[4];
++    _mm_store_ps(a, before); _mm_store_ps(b, now); _mm_store_ps(c, shown);
++    off = std::sqrt(off);
++    const auto pixels = off / (PIXEL * Away(b));
++    if (pixels < 10 || cameraSteps < 2) return;
++    float moved = 0;
++    for (int i = 0; i < 3; ++i) moved += (b[i] - a[i]) * (b[i] - a[i]);
++    moved = std::sqrt(moved);
++    if (moved > 0.6f) return; // put somewhere else
++    Note(t.model, what, off, 0.5f * moved, b, bone);
++    static std::atomic<std::uint32_t> of{0}, many{0}; // of a crowd at most forty in a step
++    if (of.exchange(stepNumber, std::memory_order_relaxed) != stepNumber) many.store(0, std::memory_order_relaxed);
++    if (many.fetch_add(1, std::memory_order_relaxed) >= 40) return;
++    MoveLog::Beside m{};
++    if (const char* name = At<const char*>(t.model, 0x10); name != nullptr) std::strncpy(m.name, name, sizeof(m.name) - 1);
++    std::strncpy(m.what, what, sizeof(m.what) - 1);
++    if (const auto f = limbs.Doing(); f >= 0) { const auto& clip = Limbs::Clips().Of(f); std::snprintf(m.doing, sizeof(m.doing), "%.30s %d", clip.name.c_str(), f - clip.first); }
++    m.bone = bone; m.beside = off; m.moved = moved; m.pixels = pixels; m.use = t.useShown; m.held = t.holder != nullptr ? 1 : 0;
++    std::copy_n(a, 3, m.before); std::copy_n(b, 3, m.now); std::copy_n(c, 3, m.shown);
++    if (auto* log = MoveLog::Writer::Get(); log != nullptr) if (auto* to = log->Take(MoveLog::BESIDE, stepNumber, sizeof(m)); to != nullptr) { std::memcpy(to, &m, sizeof(m)); log->Done(); }
++}
++// After each step, for a playthrough that is logged: his bones, where he is, the camera.
++void LogMoves() {
++    auto* log = MoveLog::Writer::Get();
++    if (log == nullptr || astro.empty() || limbs.parts.empty() || limbs.steps == 0) return;
++    MoveLog::Step s{};
++    std::memcpy(s.place, &limbs.place, sizeof(s.place));
++    std::memcpy(s.camera, &cameraNow, sizeof(s.camera));
++    s.flags = (cameraSteps > 0 ? 1 : 0) | (astroKnown ? 2 : 0);
++    s.memory = limbs.memory; s.kept = limbs.kept; s.frame = limbs.Doing();
++    if (auto* to = log->Take(MoveLog::STEP, stepNumber, sizeof(s)); to != nullptr) { std::memcpy(to, &s, sizeof(s)); log->Done(); }
++    for (std::uint32_t i = 0; i < limbs.parts.size(); ++i) {
++        const auto& p = limbs.parts[i];
++        MoveLog::Part q{i, p.bones, {}};
++        if (const char* name = At<const char*>(p.model, 0x10); name != nullptr) std::strncpy(q.name, name, sizeof(q.name) - 1);
++        if (auto* to = log->Take(MoveLog::PART, stepNumber, sizeof(q) + p.bones * sizeof(Matrix)); to != nullptr) { std::memcpy(to, &q, sizeof(q)); std::memcpy(to + sizeof(q), Limbs::At0(p, limbs.steps - 1), p.bones * sizeof(Matrix)); log->Done(); }
++    }
++    if (static std::uint32_t n = 0; stepNumber % 300 == 150 && n++ % 60 == 0) { // every five minutes, never in the same step as the line about flicker
++        char text[200];
++        std::snprintf(text, sizeof(text), "movements in %s: second %.1f there is now, %.1f MB so far, %u records left out, %.1f s of packing", log->name.c_str(), MoveLog::Seconds() - log->start, static_cast<double>(log->written.load()) * 1e-6, log->lost.load(), static_cast<double>(log->spent.load()) * 1e-6);
++        Note("ANYPS5_LOG_FLICKER", text);
++    }
++}
+ Matrix Times(const Matrix& a, const Matrix& b) { // first a, then b
+     Matrix out;
+     const __m128 rows[4] = {_mm_loadu_ps(b.m[0]), _mm_loadu_ps(b.m[1]), _mm_loadu_ps(b.m[2]), _mm_loadu_ps(b.m[3])};
+@@ -928,10 +1175,36 @@ void LookAtSurface(std::uint8_t* pose, const Track& t, bool still) {
+     if (!t.ownCard || t.card == nullptr || !Flicker::On()) return;
+     const auto place = At<Matrix>(pose, 0x110);
+     const bool close = std::abs(place.m[3][0] - astroNow[0]) < 1 && std::abs(place.m[3][1] - astroNow[1]) < 1 && std::abs(place.m[3][2] - astroNow[2]) < 1;
+-    if (!close && (SlotOf(reinterpret_cast<std::uint64_t>(pose)) + stepNumber) % 8 != 0) return;
++    if (!close && !Flicker::Strict() && (SlotOf(reinterpret_cast<std::uint64_t>(pose)) + stepNumber) % 8 != 0) return;
+     const auto *now = reinterpret_cast<const float*>(bonesOf(pose, 0x20)), *before = still ? now : reinterpret_cast<const float*>(bonesOf(pose, 0x28)), *shown = static_cast<const float*>(t.card);
+     const auto* rest = At<const Matrix* const>(t.model, 0x180);
+     if (now == nullptr || before == nullptr || rest == nullptr) return;
++    if (Flicker::Strict()) {
++        // the surface is as seen from where the object stands and in its own size: each of the three with the place it was drawn at
++        float size = 0;
++        for (int i = 0; i < 3; ++i) size += place.m[0][i] * place.m[0][i];
++        const auto apart = [&] { float d = 0; for (int i = 0; i < 3; ++i) { const float e = t.placeNext.m[3][i] - 0.5f * (t.place.m[3][i] + place.m[3][i]); d += e * e; } return std::sqrt(d); }();
++        const auto least = std::max(10 * Flicker::PIXEL * Flicker::Away(place.m[3]) - apart, 0.0f) / std::sqrt(std::max(size, 1e-6f));
++        const Matrix* const places[3] = {&t.place, &place, &t.placeNext};
++        float worst = 0; int bone = -1; __m128 at3[3]{};
++        for (std::uint32_t k = 0, n = At<std::uint16_t>(t.model, 0x2e); k < n; ++k) {
++            const auto *x = before + k * 12, *y = now + k * 12, *z = shown + k * 12;
++            auto a = _mm_setzero_ps();
++            for (int c = 0; c < 12; c += 4) { const auto q = _mm_loadu_ps(x + c), w = _mm_loadu_ps(y + c), e = _mm_sub_ps(_mm_loadu_ps(z + c), _mm_mul_ps(_mm_add_ps(q, w), _mm_set1_ps(0.5f))); a = _mm_add_ps(a, _mm_mul_ps(e, e)); }
++            alignas(16) float s[4]; _mm_store_ps(s, a);
++            if ((s[0] + s[1] + s[2] + s[3]) * 16 < least * least) continue; // nothing of it can be that far off
++            const auto to = Undo(rest[k]);
++            const auto spot = _mm_setr_ps(to.m[3][0], to.m[3][1], to.m[3][2], 1);
++            const auto put = [&](const float* m, const Matrix& at) {
++                const auto a = _mm_dp_ps(_mm_loadu_ps(m), spot, 0xff), b = _mm_dp_ps(_mm_loadu_ps(m + 4), spot, 0xff), c = _mm_dp_ps(_mm_loadu_ps(m + 8), spot, 0xff);
++                return _mm_add_ps(_mm_add_ps(_mm_mul_ps(a, _mm_loadu_ps(at.m[0])), _mm_mul_ps(b, _mm_loadu_ps(at.m[1]))), _mm_add_ps(_mm_mul_ps(c, _mm_loadu_ps(at.m[2])), _mm_loadu_ps(at.m[3])));
++            };
++            const auto p = put(x, *places[0]), q = put(y, *places[1]), r = put(z, *places[2]);
++            if (const auto off = Flicker::Beside(p, q, r); off > worst) { worst = off; bone = static_cast<int>(k); at3[0] = p; at3[1] = q; at3[2] = r; }
++        }
++        if (bone >= 0) flicker.Tell(t, "had a torn surface", bone, worst, at3[0], at3[1], at3[2]);
++        return;
++    }
+     const auto least = Flicker::Least(place);
+     const auto half = _mm_set1_ps(0.5f);
+     float most = 0, moved = 0;
+@@ -1127,8 +1400,13 @@ bool ExtraTaken(std::uint8_t* pose, void* memory) {
+         if (to != nullptr) {
+             const auto* later = t->limbs == limbs.steps && t->limbs != 0 ? limbs.Later(pose) : nullptr;
+             if (later != nullptr) { alignas(16) static thread_local float skins[256 * 12]; if (n <= 256) { Skin(t->model, later, skins); std::memcpy(to, skins, n * 48ull); } }
+-            const auto mix = _mm_set1_ps(t->use * (lastPart));
+-            if (later == nullptr || n > 256) for (std::uint32_t k = 0; k < n * 12; k += 4) { const auto a = _mm_loadu_ps(skin + k); _mm_storeu_ps(to + k, _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(a, _mm_loadu_ps(old + k)), mix))); }
++            const auto* which = At<const std::uint8_t* const>(t->model, 0x198) + 0x10; // as in Skin
++            const bool each = t->bones > 1 && t->use > 1e-5f && (t->what & 1) != 0 && EachBone();
++            auto mix = _mm_set1_ps(t->use * (lastPart));
++            if (later == nullptr || n > 256) for (std::uint32_t k = 0; k < n; ++k, which += 0x28) {
++                if (each) { std::int32_t bone = 0; std::memcpy(&bone, which, 4); mix = _mm_set1_ps((static_cast<std::uint32_t>(bone) < t->bones ? t->Kept()[bone] : t->use) * lastPart); }
++                for (std::uint32_t r = k * 12; r < k * 12 + 12; r += 4) { const auto a = _mm_loadu_ps(skin + r); _mm_storeu_ps(to + r, _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(a, _mm_loadu_ps(old + r)), mix))); }
++            }
+             At<void*>(pose, 0x38) = t->card;
+             At<void*>(pose, 0x30) = to;
+             t->card = to;
+@@ -1434,6 +1712,7 @@ bool APS5_VABI StepReady(void* scope) {
+         watch.Step();
+         flicker.Say();
+         limbs.Step();
++        LogMoves();
+     } else { cameraSteps = 0; worldSteps = 0; astroKnown = false; cameraObject = nullptr; astro.clear(); limbs.Step(); }
+     if (auto* engine = Engine(); engine != nullptr) {
+         if (!leaveOut) NextCardMemory(engine);

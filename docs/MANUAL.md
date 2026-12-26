@@ -121,8 +121,8 @@ On top of a pinned AnyKyty, this project adds:
 ## Known issues
 
 - **120 FPS is the highest rate offered.** Every second picture is a prediction of where things are 1/120 s after the
-  game's last step. When something changes its direction all at once, that one picture can show it a few centimetres
-  beside its real way. The game itself is not affected; choose 60 FPS if you notice it. Boss fights, cutscenes, speedrun
+  game's last step. When something changes its direction all at once, that one picture can show it beside its real
+  way, mostly by less than a centimetre, rarely by a few. The game itself is not affected; choose 60 FPS if you notice it. Boss fights, cutscenes, speedrun
   timers and levels played from start to finish have not been tested at 120 FPS yet.
 - **Memory use looks high** (17-21 GB in Task Manager): most of it is the PS5's 16 GB of shared memory, mapped as one
   block, and game files mapped from disk. Windows can page that out. The game's own memory is about 7 GB.

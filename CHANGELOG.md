@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.12.0 — 2026-12-26
+
+- **Smoother animations at 120 FPS.** Every second picture is a prediction, and Astro's pose in it could overshoot when a
+  limb stopped or turned back. The engine now reads the game's own animation clips from your copy at the start (372 clips,
+  0.1 s) and takes his next pose from them, checked for each bone against how he really moves. No bone goes further ahead
+  than its last movement allows (patch `0030`). In 61 recorded pieces of play (50,439 predicted pictures):
+
+  | Astro in the predicted pictures | v0.11.0 | v0.12.0 |
+  |---|---|---|
+  | a part of him more than 2 cm off its path | 1.23% | 0.05% |
+  | largest distance from the path | 6.6 cm | 2.4 cm |
+
+- **All other characters and objects** get the same limit for each bone, so an arm that turns back no longer overshoots with
+  the body. In three recorded levels the largest errors (the worst picture in 1000) shrank by 11 to 18%.
+- **Fixed: the 3-2-1 before a speedrun jumped at 120 FPS.** Each number shoots in and stops at once; one picture showed it 40 cm
+  too far.
+- **The log of a playthrough** (`KYTY_SLOW_LOG=<file>`) finds more: every bone of everything that moves is compared with its
+  real path, from 10 pixels at 4K on. Astro's movements go to a second file (about 60 MB an hour), with which a fault can be
+  played again without the game.
+
 ## v0.11.0 — 2026-12-26
 
 - **Fixed: Astro flickered at 120 FPS while standing still.** The predicted poses of his body, scarf and attached objects

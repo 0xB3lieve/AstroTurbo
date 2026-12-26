@@ -148,8 +148,9 @@ No setting, resolution or effect was lowered.
 **120 FPS**
 
 - **Extra pictures, not extra steps.** The game runs its own 1/60 s steps. Between two of them its last state is drawn a
-  second time: the newest controller input turns the camera and moves Astro with the game's own movement code, his animation
-  goes on, and everything else moves along its current speed. All changed values are put back before the next step.
+  second time: the newest controller input turns the camera and moves Astro with the game's own movement code, his next pose
+  comes from the game's own animation clips, and everything else moves along its current speed, limited for each bone. All
+  changed values are put back before the next step.
 - **Not frame generation.** Every picture is fully rendered from the 3D scene with its own motion vectors for TAA and DLSS.
   Nothing is blended from finished pictures, and no picture waits for the next one.
 - **Steps start as late as they can.** The engine measures how long a picture needs until the GPU has finished it and
@@ -188,7 +189,8 @@ No setting, resolution or effect was lowered.
 The code is in patches [`0022`](Source/anykyty-patches/0022-faster-graphics-core.patch) (graphics core, shaders),
 [`0023`](Source/anykyty-patches/0023-faster-system-libraries.patch) (system libraries),
 [`0024`](Source/anykyty-patches/0024-playroom-game-code.patch) (game code) and
-[`0028`](Source/anykyty-patches/0028-120-fps-extra-pictures.patch) (120 FPS).
+[`0028`](Source/anykyty-patches/0028-120-fps-extra-pictures.patch) and
+[`0030`](Source/anykyty-patches/0030-predicted-poses-from-animations-movement-log.patch) (120 FPS).
 
 ## More
 
