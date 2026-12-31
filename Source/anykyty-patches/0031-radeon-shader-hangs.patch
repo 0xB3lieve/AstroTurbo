@@ -1,0 +1,167 @@
+diff --git a/core/kyty/graphics/host_gpu/graphicContext.h b/core/kyty/graphics/host_gpu/graphicContext.h
+index 23aa3c5835dc21720c286626a275c7314a582c07..e67ae8a42aa613cd74dd7e209dea36673d2d38bf 100644
+--- a/core/kyty/graphics/host_gpu/graphicContext.h
++++ b/core/kyty/graphics/host_gpu/graphicContext.h
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-31: Source/anykyty-patches/0031-radeon-shader-hangs.patch.
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICCONTEXT_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICCONTEXT_H_
+ 
+@@ -46,6 +47,8 @@ struct GraphicContext {
+ 	bool                               shader_resource_min_lod_enabled       = false;
+ 	bool                               robust_buffer_access_enabled          = false;
+ 	bool                               ray_query_enabled                     = false;
++	bool                               shader_quad_control_enabled           = false;
++	bool                               maximal_reconvergence_enabled         = false;
+ 	bool                               compute_derivative_quads_enabled      = false;
+ 	bool                               compute_derivative_linear_enabled     = false;
+ 	bool                               r8_srgb_views                         = false;
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
+index f8180daaffda81817d8964ead4d171048dd8ab36..c8e544334d4bb37abe92d168408daee7dbf6a0b3 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
+@@ -154,6 +154,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
+ 	        .subgroup_ballot     = bool(operations & vk::SubgroupFeatureFlagBits::eBallot),
+ 	        .subgroup_shuffle    = bool(operations & vk::SubgroupFeatureFlagBits::eShuffle),
+ 	        .subgroup_quad       = bool(operations & vk::SubgroupFeatureFlagBits::eQuad),
++	        .native_quad_lanes     = graphics.shader_quad_control_enabled,
++	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
+ 	        .subgroup_stages     = SubgroupStages(graphics.subgroup_supported_stages),
+ 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
+ 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr};
+diff --git a/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index dc82f24d6fca4cc05a657b2aa452760498b702b0..4ef6231fecee8653d7c1ae117f6e4c533fb0b9de 100644
+--- a/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -601,6 +601,27 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	LOGF("Vulkan fragment shader pixel interlock: %s\n",
+ 	     graphics.fragment_shader_pixel_interlock_enabled ? "true" : "false");
+ #endif
++	// Radeon: with the engine's rebuilt helper-pixel masks some pixel shaders never end on an RX 6900 XT (device lost), with
++	// the driver's own promise they do. KYTY_NATIVE_QUADS=0: the promise is used nowhere, 1: on every card that has it
++	{
++		const char* text = std::getenv("KYTY_NATIVE_QUADS");
++		const bool  wanted = text != nullptr && text[0] != '\0' ? text[0] != '0' : physical_device.getProperties().vendorID == 0x1002u;
++		if (wanted && HasExtension(available_extensions, VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME) &&
++		    HasExtension(available_extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
++			vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderQuadControlFeaturesKHR,
++			                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>
++			    lanes;
++			physical_device.getFeatures2(&lanes.get<vk::PhysicalDeviceFeatures2>());
++			graphics.shader_quad_control_enabled =
++			    lanes.get<vk::PhysicalDeviceShaderQuadControlFeaturesKHR>().shaderQuadControl == VK_TRUE;
++			graphics.maximal_reconvergence_enabled = graphics.shader_quad_control_enabled &&
++			    lanes.get<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>().shaderMaximalReconvergence == VK_TRUE;
++			if (graphics.shader_quad_control_enabled) add(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
++			if (graphics.maximal_reconvergence_enabled) add(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
++		}
++		std::fprintf(stderr, "[kyty] helper pixels in group operations: %s\n",
++		             graphics.shader_quad_control_enabled ? "by the driver" : "rebuilt in the shaders");
++	}
+ 	graphics.sampler_filter_minmax_enabled      = supported12.samplerFilterMinmax;
+ 
+ 	auto features12                     = WindowContext::RequiredVulkan12Features();
+@@ -902,6 +923,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		device_info.pNext       = &interlock_enabled;
+ 	}
+ #endif
++	vk::PhysicalDeviceShaderQuadControlFeaturesKHR           quads_enabled {.shaderQuadControl = VK_TRUE};
++	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence_enabled {.shaderMaximalReconvergence = VK_TRUE};
++	if (graphics.shader_quad_control_enabled) {
++		auto& device_info   = create.get<vk::DeviceCreateInfo>();
++		quads_enabled.pNext = const_cast<void*>(device_info.pNext);
++		device_info.pNext   = &quads_enabled;
++	}
++	if (graphics.maximal_reconvergence_enabled) {
++		auto& device_info           = create.get<vk::DeviceCreateInfo>();
++		reconvergence_enabled.pNext = const_cast<void*>(device_info.pNext);
++		device_info.pNext           = &reconvergence_enabled;
++	}
+ 	if (graphics.present_fences_enabled) {
+ 		auto& device_info = create.get<vk::DeviceCreateInfo>();
+ 		presentation.pNext = const_cast<void*>(device_info.pNext);
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+index ed2eff6de1515df500a5c0aec16c64053cf637f1..07b27a1d82997643335b3a3f30eb29a041c9fa7d 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+@@ -1,3 +1,4 @@
++// Changed on 2026-12-31: Source/anykyty-patches/0031-radeon-shader-hangs.patch.
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SPIRVEMITTER_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SPIRVEMITTER_H_
+ 
+@@ -32,6 +33,8 @@ struct Profile {
+ 	bool subgroup_ballot = true;
+ 	bool subgroup_shuffle = true;
+ 	bool subgroup_quad = true;
++	bool native_quad_lanes = false; // VK_KHR_shader_quad_control: the card counts helper pixels in masks and lane reads
++	bool maximal_reconvergence = false;
+ 	uint32_t subgroup_stages = ~0u;
+ 	bool shader_resource_min_lod = true;
+ 	bool mesh_lds_padding = false;
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index b2a150170b2dfb8650334a843e75773f350dbe41..bbf3974d187cdf7fba40c20814db4f851e7e2ac2 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -265,6 +265,7 @@ struct EmitterState {
+ 	uint32_t                   subgroup_local_invocation_id_variable = 0;
+ 	uint32_t                   helper_invocation_variable            = 0;
+ 	bool                       quad_lanes                            = false;
++	bool                       native_quads                          = false;
+ 	uint32_t                   partial_quads                         = 0;
+ 	uint32_t                   per_vertex_variable                   = 0;
+ 	uint32_t                   point_size_variable                   = 0;
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index ad0db074960614ef38c992f15f92da58b11d8497..7c4d6c1e185759fc5ec1e52f54767adbfc3a180a 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -718,6 +718,9 @@ bool ReadsLanesAfterWqm(const IR::Program& program) {
+ void DefineInputs(EmitterState& state) {
+ 	state.quad_lanes = state.program.stage == ShaderType::Pixel && state.lane_count == 1u &&
+ 	                   ReadsLanesAfterWqm(state.program);
++	// The driver can promise what the PS5 does: helper pixels take part in group operations. Then nothing is rebuilt by hand.
++	state.native_quads = state.quad_lanes && state.profile.native_quad_lanes;
++	if (state.native_quads) state.quad_lanes = false;
+ 	state.inputs.reserve(state.program.info.inputs.size());
+ 	for (const auto& input: state.program.info.inputs) {
+ 		state.inputs.push_back({input});
+@@ -1092,6 +1095,13 @@ void DefineModule(EmitterState& state) {
+ 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+ 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
+ 	}
++	if (state.native_quads) {
++		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
++		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
++		state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
++		state.builder.RequireCapability(spv::CapabilityQuadControlKHR);
++		state.builder.RequireExtension("SPV_KHR_quad_control");
++	}
+ 	const bool fragment_barycentric =
+ 	    state.program.stage == ShaderType::Pixel &&
+ 	    std::any_of(state.inputs.begin(), state.inputs.end(), [](const InputBinding& input) {
+@@ -1159,6 +1169,13 @@ void DefineModule(EmitterState& state) {
+ 	}
+ 	if (state.program.stage == ShaderType::Pixel) {
+ 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOriginUpperLeft);
++		if (state.native_quads) {
++			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRequireFullQuadsKHR);
++			if (state.profile.maximal_reconvergence) {
++				state.builder.RequireExtension("SPV_KHR_maximal_reconvergence");
++				state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeMaximallyReconvergesKHR);
++			}
++		}
+ 		if (state.depth_variable != 0) {
+ 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDepthReplacing);
+ 		}
+diff --git a/core/kyty/graphics/shader/recompiler/ir/Serialize.h b/core/kyty/graphics/shader/recompiler/ir/Serialize.h
+index ebfff67dce9906f90e9d0eb0644beadb9df7c3c4..219bbbe45898628618f59b12a95b08ed566941d9 100644
+--- a/core/kyty/graphics/shader/recompiler/ir/Serialize.h
++++ b/core/kyty/graphics/shader/recompiler/ir/Serialize.h
+@@ -297,7 +297,7 @@ KYTY_IO_FIELDS(BdaReadWord, a, b)
+ KYTY_IO_FIELDS(BdaReadSpan, a, b, c, d, e)
+ KYTY_IO_FIELDS(BdaReadPlan, a, b)
+ KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i, j, k)
+-KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
++KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v)
+ #if defined(ANYPS5_KYTY)
+ KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i, j)
+ #else
