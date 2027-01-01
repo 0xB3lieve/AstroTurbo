@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.12.1 — 2027-01-01
+
+- **Fixed: on AMD Radeon the game stopped with code 321 when the first level loaded.** Some pixel shaders never ended there
+  and the graphics card stopped responding. Helper pixels (the ones beside a triangle's edge) are now handled by the driver
+  on these cards, instead of by masks the engine rebuilt in the shader (patch `0031`, found and fixed by
+  [MrVoshel](https://github.com/MrVoshel) on an RX 6900 XT). `KYTY_NATIVE_QUADS=0` switches it off. NVIDIA and Intel cards
+  keep the way they had.
+- The shaders are prepared once more at the first **Play** after the update.
+
 ## v0.12.0 — 2026-12-26
 
 - **Smoother animations at 120 FPS.** Every second picture is a prediction, and Astro's pose in it could overshoot when a

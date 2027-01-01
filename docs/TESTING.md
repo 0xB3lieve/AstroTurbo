@@ -1,7 +1,7 @@
 # Testing on another PC
 
 About 20 minutes. Most useful right now: **AMD Radeon**, **Intel Arc**, **Intel processors** and processors with
-**6 cores**, because nothing of the new code has run on them yet.
+**6 cores**, because little or nothing of the new code has run on them yet.
 
 ## 1. The test
 

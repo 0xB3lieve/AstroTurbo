@@ -41,8 +41,9 @@ NVIDIA's page and the folder to put it in.
 | CPU | with AVX2; 6 cores or more recommended |
 | Memory | 16 GB, 32 GB is better |
 
-**Tested so far on one PC**: Ryzen 7 9800X3D, RTX 5090, Windows 11. **AMD and Intel GPUs, Intel CPUs and CPUs with
-fewer than 8 cores have not been tested yet.** If you have one, [docs/TESTING.md](docs/TESTING.md) is a
+**Tested so far**: Ryzen 7 9800X3D, RTX 5090, Windows 11. On a Radeon RX 6900 XT the first level loads since v0.12.1;
+before, the card stopped responding. **Longer play on AMD GPUs, and Intel GPUs, Intel CPUs and CPUs with fewer than 8 cores
+have not been tested yet.** If you have one, [docs/TESTING.md](docs/TESTING.md) is a
 20-minute test that helps a lot. **The 120 FPS mode** ran at the start of 37 levels; boss fights, cutscenes, speedrun
 timers and levels played from start to finish still need testing.
 

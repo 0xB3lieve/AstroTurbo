@@ -168,4 +168,4 @@ The code is in patches [`0022`](../Source/anykyty-patches/0022-faster-graphics-c
 - In 35 level starts with an empty driver cache no frame waited for a shader of the game.
 - 120 FPS: 119.9 to 120.0 fps at the start of all 37 levels tested. In Beach speedrun, Cooling Springs and CPU Plaza the same
   recorded input gave exactly the same game with and without the extra pictures.
-- Not tested: a long play session, AMD and Intel GPUs, Intel CPUs. At 120 FPS also boss fights, cutscenes and speedrun timers.
+- Not tested: a long play session, speed on AMD and Intel GPUs, Intel CPUs. At 120 FPS also boss fights, cutscenes and speedrun timers.
